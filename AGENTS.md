@@ -10,4 +10,5 @@
 | リモート issue の管理先 | なし |
 | ローカル issue の置き場所 | `.issues/local/` |
 | ローカル issue の Git 管理 | 追跡しない |
+| 設計文書 | 要件は `docs/product/prd.md`、基本設計は `docs/design/basic-design.md` |
 | 局所検査、集約検査 | なし |
