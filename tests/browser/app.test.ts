@@ -20,6 +20,7 @@ const fixture = `
   const fields = [
     { name: "Start date", dataType: "DATE" },
     { name: "Target date", dataType: "DATE" },
+    { name: "Delivery Begins", dataType: "DATE" },
   ];
   window.setupWrites = [];
   window.requests = [];
@@ -37,14 +38,15 @@ const fixture = `
         nodes: [project], pageInfo: { hasNextPage: false, endCursor: null },
       } } } });
     }
+    if (query.includes("ProjectSetup(")) {
+      return Response.json({ data: { node: {
+        viewerCanUpdate: setupScenario && !token.endsWith("reader"),
+        readme: setupScenario ? setupReadme : "",
+        url: "https://github.com/users/octo/projects/7",
+        fields: { nodes: fields, pageInfo: endPage },
+      } } });
+    }
     if (setupScenario) {
-      if (query.includes("ProjectSetup(")) {
-        return Response.json({ data: { node: {
-          viewerCanUpdate: !token.endsWith("reader"),
-          readme: setupReadme,
-          fields: { nodes: fields, pageInfo: endPage },
-        } } });
-      }
       if (query.includes("SettingsRepository(")) {
         if (variables.owner !== "octo" || variables.name !== "plan") {
           return Response.json({ errors: [{ type: "NOT_FOUND" }] });
@@ -102,6 +104,9 @@ const fixture = `
         return Response.json({ data: { updateProjectV2: { projectV2: { id: projectId } } } });
       }
     }
+    if (query.includes("ProjectItems(")) {
+      window.lastDateFields = { start: variables.start, finish: variables.finish };
+    }
     const first = Number(variables.after || 0);
     const end = Math.min(first + 100, count);
     const nodes = [];
@@ -109,7 +114,7 @@ const fixture = `
       const offset = i % 6;
       nodes.push({
         type: "ISSUE",
-        start: i === 2 ? null : { date: plainDate(offset - 1) },
+        start: i === 2 ? null : { date: plainDate(variables.start === "Delivery Begins" ? offset - 2 : offset - 1) },
         finish: i === 2 ? null : { date: plainDate(offset + 1) },
         content: {
           __typename: "Issue",
@@ -124,9 +129,6 @@ const fixture = `
     }
     if (end === count) nodes.push({ type: "DRAFT_ISSUE" }, { type: "PULL_REQUEST" });
     return Response.json({ data: { node: {
-      readme: setupScenario ? setupReadme : "",
-      viewerCanUpdate: setupScenario && !token.endsWith("reader"),
-      url: "https://github.com/users/octo/projects/7",
       items: { nodes, pageInfo: { hasNextPage: end < count, endCursor: String(end) } },
     } } });
   };
@@ -344,7 +346,8 @@ test("101 件の issue を読み込み、WBS、日付のバー、依存、今日
       });
     })()`),
     ).toBe(false);
-    expect(await view.evaluate("window.requests.length")).toBe(3);
+    // Project list, field metadata, and two issue pages.
+    expect(await view.evaluate("window.requests.length")).toBe(4);
   });
 }, 15_000);
 
@@ -438,6 +441,12 @@ test("PLN-2: 了承後に設定を保存し、応答が失われたあとも重�
       const input = document.querySelector("#setup-repository");
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "octo/plan");
       input.dispatchEvent(new Event("input", { bubbles: true }));
+      const start = document.querySelector("#setup-start");
+      start.value = "Delivery Begins";
+      start.dispatchEvent(new Event("change", { bubbles: true }));
+      const finish = document.querySelector("#setup-finish");
+      finish.value = "";
+      finish.dispatchEvent(new Event("change", { bubbles: true }));
     })()`);
     await click("Preview changes");
     await expect
@@ -448,9 +457,9 @@ test("PLN-2: 了承後に設定を保存し、応答が失われたあとも重�
     const preview = await view.evaluate(
       'document.querySelector(".setup-preview").textContent',
     );
-    expect(preview).toContain("Start date, Target date");
+    expect(preview).toContain("Planned Start · Delivery Begins");
     expect(preview).toContain("octo/plan/.gitplan/project/plan.json");
-    expect(preview).toContain("GP Mode");
+    expect(preview).toContain("Scheduling Mode");
     expect(await view.evaluate("window.setupWrites")).toEqual([]);
 
     await click("Approve and save to GitHub");
@@ -458,10 +467,10 @@ test("PLN-2: 了承後に設定を保存し、応答が失われたあとも重�
       .poll(() =>
         view.evaluate('document.querySelector("[role=alert]")?.textContent'),
       )
-      .toContain("GP Dependencies");
+      .toContain("Planned Finish");
     expect(await view.evaluate("window.setupWrites")).toEqual([
       "file",
-      "GP Dependencies",
+      "Planned Finish",
     ]);
 
     await click("Retry saving");
@@ -472,13 +481,14 @@ test("PLN-2: 了承後に設定を保存し、応答が失われたあとも重�
       .toBe("Plan setup was saved.");
     const writes = [
       "file",
-      "GP Dependencies",
-      "GP Duration",
-      "GP Progress",
-      "GP Mode",
-      "GP Constraint",
-      "GP Deadline",
-      "GP Actual Finish",
+      "Planned Finish",
+      "GitPlan Dependency Type and Lag",
+      "Duration (workdays)",
+      "Progress (%)",
+      "Scheduling Mode",
+      "GitPlan Schedule Constraints",
+      "Deadline",
+      "Actual Finish",
       "readme",
     ];
     expect(await view.evaluate("window.setupWrites")).toEqual(writes);
@@ -490,6 +500,10 @@ test("PLN-2: 了承後に設定を保存し、応答が失われたあとも重�
         'document.querySelector(".plan-heading")?.textContent',
       ),
     ).toContain("Shared settings · octo/plan");
+    expect(await view.evaluate("window.lastDateFields")).toEqual({
+      start: "Delivery Begins",
+      finish: "Planned Finish",
+    });
     expect(await view.evaluate("window.setupWrites")).toEqual(writes);
   });
 }, 15_000);

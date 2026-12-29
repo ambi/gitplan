@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createGitHubStore } from "./github";
 
 const project = { id: "P1", title: "Release", number: 1 };
+const endPage = { hasNextPage: false, endCursor: null };
 const issue = (index: number) => ({
   type: "ISSUE",
   start: { date: "2026-12-29" },
@@ -30,7 +31,16 @@ test("PLN-1: Project の全ページから issue だけを読み、階層と依�
     });
     const { query, variables } = JSON.parse(String(init?.body));
     expect(query).toMatch(/^\s*query\b/);
+    if (query.includes("ProjectSetup(")) {
+      return Response.json({
+        data: { node: { fields: { nodes: [], pageInfo: endPage } } },
+      });
+    }
     expect(query).toContain("items(first: 100, after: $after)");
+    expect(variables).toMatchObject({
+      start: "Start date",
+      finish: "Target date",
+    });
     cursors.push(variables.after);
     const items = variables.after
       ? {
@@ -119,8 +129,14 @@ test.each([
 });
 
 test("権限で伏せられた項目があれば、不完全な計画を表示しない", async () => {
-  const store = createGitHubStore("fixture-token", async () =>
-    Response.json({
+  const store = createGitHubStore("fixture-token", async (_url, init) => {
+    const { query } = JSON.parse(String(init.body));
+    if (query.includes("ProjectSetup(")) {
+      return Response.json({
+        data: { node: { fields: { nodes: [], pageInfo: endPage } } },
+      });
+    }
+    return Response.json({
       data: {
         node: {
           items: {
@@ -129,8 +145,8 @@ test("権限で伏せられた項目があれば、不完全な計画を表示�
           },
         },
       },
-    }),
-  );
+    });
+  });
   await expect(store.readPlan(project)).rejects.toMatchObject({
     kind: "permissions",
   });
@@ -172,10 +188,16 @@ test("PLN-2: 確認後に必要なフィールドが増えたら書き込み前�
     throw new Error("unexpected request");
   });
 
-  const preview = await store.previewSetup(project, "org/settings");
-  expect(preview.reusedDates).toEqual(["Start date"]);
+  const preview = await store.previewSetup(project, "org/settings", {
+    start: "Start date",
+    finish: "",
+  });
+  expect(preview.dateFields).toEqual({
+    start: "Start date",
+    finish: "Planned Finish",
+  });
   expect(preview.fields).toContainEqual({
-    name: "Target date",
+    name: "Planned Finish",
     dataType: "DATE",
   });
   fields = [];
@@ -184,4 +206,72 @@ test("PLN-2: 確認後に必要なフィールドが増えたら書き込み前�
     kind: "setupChanged",
   });
   expect(writes).toEqual([]);
+});
+
+test("旧形式の共有設定は Start date と Target date で開く", async () => {
+  const store = createGitHubStore("fixture-token", async (_url, init) => {
+    const { query, variables } = JSON.parse(String(init.body));
+    if (query.includes("ProjectSetup(")) {
+      return Response.json({
+        data: {
+          node: {
+            readme: "GitPlan: `org/settings/.gitplan/P1/plan.json`",
+            viewerCanUpdate: false,
+            fields: {
+              nodes: [
+                { name: "Planned Start", dataType: "DATE" },
+                { name: "Planned Finish", dataType: "DATE" },
+              ],
+              pageInfo: endPage,
+            },
+          },
+        },
+      });
+    }
+    if (query.includes("SettingsRepository(")) {
+      return Response.json({
+        data: {
+          repository: {
+            nameWithOwner: "org/settings",
+            viewerPermission: "READ",
+            defaultBranchRef: { name: "main", target: { oid: "base-commit" } },
+          },
+        },
+      });
+    }
+    if (query.includes("SettingsFile(")) {
+      return Response.json({
+        data: {
+          repository: {
+            object: {
+              text: JSON.stringify({
+                version: 1,
+                projectId: project.id,
+                calendar: {
+                  weekdays: [1, 2, 3, 4, 5],
+                  holidays: [],
+                  workingDays: [],
+                },
+                anchor: { direction: "from-start", date: null },
+                defaultRepository: "org/settings",
+              }),
+            },
+          },
+        },
+      });
+    }
+
+    expect(query).toContain("ProjectItems(");
+    expect(variables).toMatchObject({
+      start: "Start date",
+      finish: "Target date",
+    });
+    return Response.json({
+      data: { node: { items: { nodes: [issue(1)], pageInfo: endPage } } },
+    });
+  });
+
+  const plan = await store.readPlan(project);
+  expect(plan.settings?.repository).toBe("org/settings");
+  expect(plan.tasks.get("I1")?.finish).toBe("2027-01-02");
 });

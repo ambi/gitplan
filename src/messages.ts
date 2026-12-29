@@ -38,8 +38,8 @@ const ja = {
   month: "月",
   today: "今日",
   table: "タスク",
-  start: "開始日",
-  finish: "終了日",
+  start: "開始予定日",
+  finish: "終了予定日",
   emptyPlan: "この Project に表示できる issue はありません。",
   taskCount: (count: number) => `${count.toLocaleString("ja")} 件のタスク`,
   setup: "計画を初期設定",
@@ -52,11 +52,12 @@ const ja = {
   setupRetry: "保存を再試行",
   setupSaving: "GitHub に保存中…",
   setupBack: "計画に戻る",
-  setupEdit: "保存先を指定し直す",
+  setupEdit: "設定を変更",
   setupNewFields: "追加するフィールド",
-  setupReuseDates: "流用する日付フィールド",
+  setupCreateDate: (name: string) => `${name} を作成`,
   setupFile: "作成する設定ファイル",
   setupExistingFile: "使う設定ファイル",
+  setupUpdateFile: "更新する設定ファイル",
   setupReadme: "Project README への追記",
   setupShared: (repository: string) => `共有設定 · ${repository}`,
   setupSuccess: "計画の初期設定を保存しました。",
@@ -80,6 +81,8 @@ const ja = {
     repositoryWrite: "設定用リポジトリへの書き込み権限が必要です。",
     emptyRepository:
       "設定用リポジトリのデフォルトブランチが見つかりません。先に GitHub で最初のコミットを作ってください。",
+    sameDateField:
+      "開始予定日と終了予定日には、期限や実績終了日とは別のフィールドを一つずつ選んでください。",
     fieldConflict:
       "同じ名前のフィールドが複数あるか、型や選択肢が一致しません。GitHub で確認してください。",
     fieldLimit:
@@ -137,8 +140,8 @@ const en: typeof ja = {
   month: "Month",
   today: "Today",
   table: "Tasks",
-  start: "Start",
-  finish: "Finish",
+  start: "Planned Start",
+  finish: "Planned Finish",
   emptyPlan: "There are no issues to display in this project.",
   taskCount: (count) =>
     `${count.toLocaleString("en")} ${count === 1 ? "task" : "tasks"}`,
@@ -152,11 +155,12 @@ const en: typeof ja = {
   setupRetry: "Retry saving",
   setupSaving: "Saving to GitHub…",
   setupBack: "Back to plan",
-  setupEdit: "Choose a repository again",
+  setupEdit: "Edit setup",
   setupNewFields: "Fields to add",
-  setupReuseDates: "Date fields to reuse",
+  setupCreateDate: (name: string) => `Create ${name}`,
   setupFile: "Settings file to create",
   setupExistingFile: "Settings file to use",
+  setupUpdateFile: "Settings file to update",
   setupReadme: "Line to add to the project README",
   setupShared: (repository: string) => `Shared settings · ${repository}`,
   setupSuccess: "Plan setup was saved.",
@@ -180,6 +184,8 @@ const en: typeof ja = {
     repositoryWrite: "You need write access to the settings repository.",
     emptyRepository:
       "The settings repository has no default branch. Create its first commit on GitHub.",
+    sameDateField:
+      "Choose two distinct fields for the planned dates, separate from the deadline and actual finish.",
     fieldConflict:
       "A field name is duplicated or its type or options do not match. Check the field on GitHub.",
     fieldLimit:
