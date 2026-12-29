@@ -1,5 +1,8 @@
 import { GitHubError } from "./github";
 import { type Language, messages } from "./messages";
+import { scheduleMessages } from "./schedule-view";
+import { taskDependencies, taskMode } from "./schedule";
+import type { Task } from "./plan";
 import type { useWbs } from "./use-wbs";
 import { wbsMessages } from "./wbs-messages";
 
@@ -12,10 +15,31 @@ export function WbsPanel({
 }) {
   const text = wbsMessages[language];
   const general = messages[language];
+  const schedule = scheduleMessages[language];
   const problem = (error: NonNullable<typeof wbs.problem>) =>
     error instanceof GitHubError ? general.errors[error.kind] : text[error];
   const taskTitle = (id?: string) =>
     id ? (wbs.plan.tasks.get(id)?.title ?? id) : text.root;
+  const describeSchedule = (task: Task) =>
+    [
+      taskMode(task) === "manual" ? schedule.manual : schedule.auto,
+      [task.start, task.finish].filter(Boolean).join(" – "),
+      task.duration === undefined
+        ? ""
+        : `${schedule.duration} ${task.duration}`,
+      task.startNoEarlierThan
+        ? schedule.lowerBound(task.startNoEarlierThan)
+        : "",
+      [task.fixedStart, task.fixedFinish].filter(Boolean).join(" – "),
+      taskDependencies(task)
+        .map(
+          ({ from, type, lag }) =>
+            `${taskTitle(from)} ${type}${lag > 0 ? "+" : ""}${lag || ""}`,
+        )
+        .join(", "),
+    ]
+      .filter(Boolean)
+      .join(" · ");
 
   return (
     <>
@@ -45,24 +69,67 @@ export function WbsPanel({
                 <p>
                   {conflict.title || text.root} · {text.conflict[conflict.kind]}
                 </p>
-                <div className="wbs-actions">
-                  <button
-                    type="button"
-                    onClick={() => wbs.choose(conflict, true)}
-                  >
-                    {text.keepLocal} ·{" "}
-                    {conflict.local ||
-                      (conflict.kind === "presence" ? text.absent : text.root)}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => wbs.choose(conflict, false)}
-                  >
-                    {text.keepRemote} ·{" "}
-                    {conflict.remote ||
-                      (conflict.kind === "presence" ? text.absent : text.root)}
-                  </button>
-                </div>
+                {conflict.kind === "automaticDates" ? (
+                  <>
+                    <p>
+                      {schedule.externalDates} {conflict.remote}
+                    </p>
+                    <div className="wbs-actions">
+                      <button
+                        type="button"
+                        disabled={wbs.applying || !conflict.remote}
+                        onClick={() =>
+                          wbs.chooseAutomaticDates(conflict, "fixed")
+                        }
+                      >
+                        {schedule.fixed}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={wbs.applying}
+                        onClick={() =>
+                          wbs.chooseAutomaticDates(conflict, "manual")
+                        }
+                      >
+                        {schedule.keepManual}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={wbs.applying}
+                        onClick={() =>
+                          wbs.chooseAutomaticDates(conflict, "recalculate")
+                        }
+                      >
+                        {schedule.recalculate}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="wbs-actions">
+                    <button
+                      type="button"
+                      disabled={wbs.applying}
+                      onClick={() => wbs.choose(conflict, true)}
+                    >
+                      {text.keepLocal} ·{" "}
+                      {conflict.local ||
+                        (conflict.kind === "presence"
+                          ? text.absent
+                          : text.root)}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={wbs.applying}
+                      onClick={() => wbs.choose(conflict, false)}
+                    >
+                      {text.keepRemote} ·{" "}
+                      {conflict.remote ||
+                        (conflict.kind === "presence"
+                          ? text.absent
+                          : text.root)}
+                    </button>
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -98,6 +165,7 @@ export function WbsPanel({
                     text.renameChange(previous?.title ?? "", task.title),
                   parent: () =>
                     text.parentChange(task.title, taskTitle(task.parent)),
+                  schedule: () => `${task.title} · ${describeSchedule(task)}`,
                 };
                 return <li key={`${kind}:${task.id}`}>{message[kind]()}</li>;
               })}

@@ -14,7 +14,8 @@ const fixture = `
   const endPage = { hasNextPage: false, endCursor: null };
   const scenario = new URL(location.href).searchParams;
   const setupScenario = scenario.has("setup");
-  const wbsScenario = scenario.has("wbs");
+  const scheduleScenario = scenario.has("schedule");
+  const wbsScenario = scenario.has("wbs") || scheduleScenario;
   const issues = [
     { id: "a", number: 1, title: "Preparation" },
     { id: "b", number: 2, title: "Review" },
@@ -33,7 +34,8 @@ const fixture = `
   }
   window.changeTitle = title => { issues[0].title = title; };
   const repo = { nameWithOwner: "octo/plan" };
-  const node = issue => ({ __typename: "Issue", ...issue, repository: repo, parent: issue.parent ? { id: issue.parent } : null, blockedBy: { nodes: [] } });
+  const node = issue => ({ __typename: "Issue", ...issue, repository: repo, parent: issue.parent ? { id: issue.parent } : null,
+    blockedBy: { nodes: (issue.predecessors || []).map(id => ({ id, number: issues.find(issue => issue.id === id).number, repository: repo })) } });
   const response = data => Response.json({ data });
   const settingsPath = ".gitplan/project/plan.json";
   let setupReadme = "Existing team notes";
@@ -44,6 +46,31 @@ const fixture = `
     { name: "Target date", dataType: "DATE" },
     { name: "Delivery Begins", dataType: "DATE" },
   ];
+  let schedulingSettings = {
+    version: 1, projectId: project.id, defaultRepository: "octo/plan",
+    calendar: { weekdays: [1, 2, 3, 4, 5], holidays: [], workingDays: [] },
+    anchor: { direction: "from-start", date: null },
+  };
+  if (scheduleScenario) {
+    fields[0].id = "start";
+    fields[1].id = "finish";
+    fields.push(
+      { id: "duration", name: "Duration (workdays)", dataType: "NUMBER" },
+      { id: "mode", name: "GP Mode", dataType: "SINGLE_SELECT",
+        options: [{ id: "m-auto", name: "asap" }, { id: "m-manual", name: "manual" }] },
+      { id: "dependencyText", name: "GP Dependencies", dataType: "TEXT" },
+      { id: "constraintText", name: "GitPlan Schedule Constraints", dataType: "TEXT" },
+    );
+    issues[0].schedule = { start: { date: "2027-01-08" }, finish: { date: "2027-01-08" } };
+    issues[1].schedule = { mode: { name: "asap" }, duration: { number: 1 } };
+    issues[2].schedule = { mode: { name: "asap" }, duration: { number: 0 } };
+    window.changeSchedule = (id, value) => Object.assign(issues.find(issue => issue.id === id).schedule, value);
+    window.scheduleWrites = [];
+    if (scenario.has("gantt")) {
+      schedulingSettings.anchor.date = "2027-01-08";
+      schedulingSettings.calendar.holidays = ["2027-01-11"];
+    }
+  }
   window.setupWrites = [];
   window.requests = [];
   window.fetch = async (url, init) => {
@@ -70,16 +97,23 @@ const fixture = `
         ...repo, viewerPermission: "WRITE", defaultBranchRef: { name: "main", target: { oid: "head" } },
       } });
       if (query.includes("SettingsFile(")) return response({ repository: { object: {
-        __typename: "Blob", isTruncated: false, text: JSON.stringify({
-          version: 1, projectId: project.id, defaultRepository: "octo/plan",
-          calendar: { weekdays: [1, 2, 3, 4, 5], holidays: [], workingDays: [] },
-          anchor: { direction: "from-start", date: null },
-        }),
+        __typename: "Blob", isTruncated: false, text: JSON.stringify(schedulingSettings),
       } } });
       if (query.includes("ProjectItems(")) return response({ node: { items: {
-        nodes: membership.map(id => ({ type: "ISSUE", id: "item-" + id, content: node(issues.find(issue => issue.id === id)) })),
+        nodes: membership.map(id => {
+          const issue = issues.find(issue => issue.id === id);
+          return { type: "ISSUE", id: "item-" + id, content: node(issue), ...issue.schedule };
+        }),
         pageInfo: endPage,
       } } });
+      if (scheduleScenario && query.includes("SavePlanSettings(")) {
+        const { expectedHeadOid, fileChanges } = variables.input;
+        if (expectedHeadOid !== "head" || fileChanges.additions[0].path !== settingsPath)
+          throw new Error("Unexpected calendar commit target");
+        schedulingSettings = JSON.parse(atob(fileChanges.additions[0].contents));
+        window.scheduleWrites.push(["calendar", schedulingSettings]);
+        return response({ createCommitOnBranch: { commit: { oid: "saved" } } });
+      }
       if (query.includes("WbsChildOrder(")) return response({ nodes: variables.ids.map(id => ({
         id, subIssues: { nodes: issues.filter(issue => issue.parent === id).map(({ id }) => ({ id })) },
       })) });
@@ -97,6 +131,20 @@ const fixture = `
       }
       if (query.includes("WbsWriteTask(")) {
         const input = variables.input;
+        if (scheduleScenario && query.includes("addBlockedBy(")) {
+          const issue = issues.find(issue => issue.id === input.issueId);
+          (issue.predecessors ||= []).push(input.blockingIssueId);
+          window.scheduleWrites.push(["blockedBy", input.issueId, input.blockingIssueId]);
+          return response({ addBlockedBy: { issue: { id: input.issueId } } });
+        }
+        if (scheduleScenario && query.includes("updateProjectV2ItemFieldValue(")) {
+          const issue = issues.find(issue => "item-" + issue.id === input.itemId);
+          const value = input.fieldId === "mode"
+            ? { name: input.value.singleSelectOptionId === "m-auto" ? "asap" : "manual" } : input.value;
+          issue.schedule[input.fieldId] = value;
+          window.scheduleWrites.push([input.fieldId, issue.id, input.value]);
+          return response({ updateProjectV2ItemFieldValue: { projectV2Item: { id: input.itemId } } });
+        }
         if (query.includes("addProjectV2ItemById(")) {
           membership.push(input.contentId);
           window.wbsWrites.push("add:" + input.contentId);
@@ -799,3 +847,194 @@ test("SYN-1、SYN-3: フォーカスと定期更新で読み込み、利用上�
       .toEqual(["c", "a", "b"]);
   });
 }, 20_000);
+
+async function setInput(view: Bun.WebView, selector: string, value: string) {
+  await view.evaluate(`(() => {
+    const input = document.querySelector(${JSON.stringify(selector)});
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.blur();
+  })()`);
+}
+
+async function setCalendar(view: Bun.WebView) {
+  await clickButton(view, "Work calendar");
+  await setInput(view, '.schedule-editor input[type="date"]', "2027-01-08");
+  await view.evaluate(`(() => {
+    const select = document.querySelector(".schedule-editor select");
+    select.value = "2027";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await clickButton(view, "Add Japanese holidays");
+  await clickButton(view, "Preview schedule");
+}
+
+test("CAL-1、SCH-1、DEP-1、DEP-2: 稼働日とラグを表に反映し、確認して GitHub に保存する", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule", url));
+    await connect(view, "fixture-schedule");
+    await clickButton(view, "Open project");
+    await setCalendar(view);
+    expect(await view.evaluate("window.scheduleWrites")).toEqual([]);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-task=c].milestone") !== null',
+        ),
+      )
+      .toBe(true);
+    await clickButton(view, "Save calendar to GitHub");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "window.scheduleWrites[0]?.[1].calendar.holidays.includes('2027-01-11')",
+        ),
+      )
+      .toBe(true);
+
+    await clickButton(view, "Edit WBS");
+    await setInput(view, 'input[aria-label="Review · Predecessors"]', "1FS+1d");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=b]").closest("tr").cells[2].textContent',
+        ),
+      )
+      .toBe("2027-01-13");
+
+    await setInput(
+      view,
+      'input[aria-label="Preparation · Predecessors"]',
+      "2FS",
+    );
+    await expect
+      .poll(() =>
+        view.evaluate('document.querySelector("[role=alert]")?.textContent'),
+      )
+      .toContain("Preparation → Review → Preparation");
+    expect(
+      await view.evaluate(
+        "document.querySelector('input[aria-label=\"Preparation · Predecessors\"]').value",
+      ),
+    ).toBe("");
+    expect(await view.evaluate("window.scheduleWrites.length")).toBe(1);
+
+    await clickButton(view, "Review changes");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("window.scheduleWrites.slice(1)"), {
+        timeout: 10_000,
+      })
+      .toEqual([
+        ["blockedBy", "b", "a"],
+        ["dependencyText", "b", { text: "#1 FS+1" }],
+        ["start", "b", { date: "2027-01-13" }],
+        ["finish", "b", { date: "2027-01-13" }],
+        ["start", "c", { date: "2027-01-08" }],
+        ["finish", "c", { date: "2027-01-08" }],
+      ]);
+
+    await view.evaluate(`(() => {
+      window.changeSchedule("b", { start: { date: "2027-01-15" }, finish: { date: "2027-01-15" } });
+      window.refreshWbs();
+    })()`);
+    await expect
+      .poll(() =>
+        view.evaluate('document.querySelector("#wbs-conflicts")?.textContent'),
+      )
+      .toContain("conflict");
+    await clickButton(view, "Fix to GitHub dates");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=b]").closest("tr").cells[2].textContent',
+        ),
+      )
+      .toBe("2027-01-15");
+  });
+}, 20_000);
+
+async function elementCenter(
+  view: Bun.WebView,
+  selector: string,
+): Promise<{ x: number; y: number }> {
+  return view.evaluate(`(() => {
+    const bounds = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+  })()`);
+}
+
+async function dragChart(
+  view: Bun.WebView,
+  source: { x: number; y: number },
+  target: { x: number; y: number },
+) {
+  await view.cdp("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    button: "left",
+    buttons: 1,
+    clickCount: 1,
+    ...source,
+  });
+  await view.cdp("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    buttons: 1,
+    ...target,
+  });
+  await view.cdp("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    button: "left",
+    buttons: 0,
+    clickCount: 1,
+    ...target,
+  });
+}
+
+test("GNT-1: バーの移動、期間変更、依存のドラッグが表に反映される", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&gantt", url));
+    await connect(view, "fixture-schedule");
+    await clickButton(view, "Open project");
+    await clickButton(view, "Edit WBS");
+    const bar = '[data-task="b"][data-gesture="move"]';
+    const readFinish = () =>
+      view.evaluate(
+        'document.querySelector("[data-wbs-task=b]").closest("tr").cells[3].textContent',
+      );
+    await view.scrollTo(bar);
+    const source = await elementCenter(view, bar);
+    await dragChart(view, source, { x: source.x + 60, y: source.y });
+    await expect.poll(readFinish).toBe("2027-01-12");
+    expect(await view.evaluate("document.body.textContent")).toContain(
+      "This task cannot start before 2027-01-12.",
+    );
+
+    const resize = await elementCenter(
+      view,
+      '[data-task="b"][data-gesture="resize"]',
+    );
+    await dragChart(view, resize, { x: resize.x + 30, y: resize.y });
+    await expect.poll(readFinish).toBe("2027-01-14");
+
+    const link = await elementCenter(
+      view,
+      '[data-task="b"][data-gesture="link"]',
+    );
+    const milestone = await elementCenter(view, '[data-task="c"].milestone');
+    await dragChart(view, link, milestone);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "document.querySelector('input[aria-label=\"Publish · Predecessors\"]').value",
+        ),
+      )
+      .toBe("2FS");
+    expect(
+      await view.evaluate(
+        'document.querySelector("[data-wbs-task=c]").closest("tr").cells[2].textContent',
+      ),
+    ).toBe("2027-01-15");
+    expect(await view.evaluate("window.scheduleWrites")).toEqual([]);
+  });
+});

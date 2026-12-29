@@ -1,7 +1,19 @@
 import type { Task } from "./plan";
+import {
+  sameValue,
+  scheduleProperties,
+  type ScheduleProperty,
+  withProperty,
+} from "./schedule-fields";
+import { taskMode } from "./schedule";
 import type { Step } from "./wbs-apply";
 
 export type Edit =
+  | {
+      kind: "schedule";
+      id: string;
+      patch: Partial<Pick<Task, ScheduleProperty>>;
+    }
   | { kind: "add"; task: Task; after?: string }
   | { kind: "rename"; id: string; title: string }
   | { kind: "up" | "down" | "indent" | "outdent" | "remove"; id: string }
@@ -38,6 +50,12 @@ export function editTasks(tasks: Task[], edit: Edit): Task[] {
   }
   const task = tasks.find(({ id }) => id === edit.id);
   if (!task) return tasks;
+  if (edit.kind === "schedule") {
+    const next = { ...task, ...edit.patch };
+    return scheduleProperties.every((key) => sameValue(next[key], task[key]))
+      ? tasks
+      : tasks.map((entry) => (entry === task ? next : entry));
+  }
   if (edit.kind === "rename") {
     const title = edit.title.trim();
     return title && title !== task.title
@@ -93,12 +111,19 @@ export function editTasks(tasks: Task[], edit: Edit): Task[] {
 
 export type Conflict = {
   key: string;
-  kind: "title" | "parent" | "presence" | "order";
+  kind:
+    | "title"
+    | "parent"
+    | "presence"
+    | "order"
+    | "schedule"
+    | "automaticDates";
   title: string;
   local: string;
   remote: string;
   remoteOrder?: string[];
   id?: string;
+  property?: ScheduleProperty;
 };
 
 type Creation = { repository: string };
@@ -228,7 +253,10 @@ function rebase(base: Task[], local: Task[], remote: Task[]) {
       if (
         original.title !== remaining.title ||
         original.parent !== remaining.parent ||
-        moved
+        moved ||
+        scheduleProperties.some(
+          (key) => !sameValue(original[key], remaining[key]),
+        )
       ) {
         conflicts.push({
           key: `presence:${id}`,
@@ -243,7 +271,7 @@ function rebase(base: Task[], local: Task[], remote: Task[]) {
       continue;
     }
 
-    const merged = { ...current };
+    let merged = { ...current };
     for (const key of ["title", "parent"] as const) {
       if (edited[key] === original[key]) continue;
       if (current[key] !== original[key] && edited[key] !== current[key]) {
@@ -262,6 +290,44 @@ function rebase(base: Task[], local: Task[], remote: Task[]) {
       }
       if (key === "title") merged.title = edited.title;
       else merged.parent = edited.parent;
+    }
+    const remoteDates = [current.start, current.finish];
+    const originalDates = [original.start, original.finish];
+    if (
+      taskMode(original) !== "manual" &&
+      taskMode(current) !== "manual" &&
+      !sameValue(remoteDates, originalDates)
+    ) {
+      conflicts.push({
+        key: `automaticDates:${id}`,
+        kind: "automaticDates",
+        id,
+        title: edited.title,
+        local: originalDates.filter(Boolean).join(" – "),
+        remote: remoteDates.filter(Boolean).join(" – "),
+      });
+    }
+    for (const property of scheduleProperties) {
+      if (sameValue(edited[property], original[property])) continue;
+      if (
+        !sameValue(current[property], original[property]) &&
+        !sameValue(edited[property], current[property]) &&
+        !(
+          (property === "start" || property === "finish") &&
+          taskMode(edited) !== "manual"
+        )
+      ) {
+        conflicts.push({
+          key: `${property}:${id}`,
+          kind: "schedule",
+          property,
+          id,
+          title: edited.title,
+          local: String(edited[property] ?? ""),
+          remote: String(current[property] ?? ""),
+        });
+      }
+      merged = withProperty(merged, edited, property);
     }
     tasks.push(merged);
   }
@@ -326,6 +392,28 @@ function keepUnresolved(
   const ours = local.find(({ id }) => id === conflict.id);
   const theirs = remote.find(({ id }) => id === conflict.id);
   switch (conflict.kind) {
+    case "automaticDates":
+      return ours && theirs && taskMode(theirs) !== "manual"
+        ? [
+            {
+              ...conflict,
+              remote: [theirs.start, theirs.finish].filter(Boolean).join(" – "),
+            },
+          ]
+        : [];
+    case "schedule": {
+      const { property } = conflict;
+      if (!ours || !theirs || !property) return [conflict];
+      return sameValue(ours[property], theirs[property])
+        ? []
+        : [
+            {
+              ...conflict,
+              local: String(ours[property] ?? ""),
+              remote: String(theirs[property] ?? ""),
+            },
+          ];
+    }
     case "presence":
       return Boolean(ours) === Boolean(theirs)
         ? []
@@ -408,6 +496,18 @@ export function resolveConflict(
   if (!keepLocal) {
     const current = draft.base.find(({ id }) => id === conflict.id);
     switch (conflict.kind) {
+      case "automaticDates":
+        break;
+      case "schedule":
+        if (conflict.property && current) {
+          const property = conflict.property;
+          tasks = tasks.map((task) =>
+            task.id === current.id
+              ? withProperty(task, current, property)
+              : task,
+          );
+        }
+        break;
       case "order":
         tasks = withOrder(tasks, conflict.remoteOrder ?? []);
         break;
@@ -433,6 +533,39 @@ export function resolveConflict(
         break;
     }
   }
+  return {
+    ...changeDraft(draft, tasks),
+    conflicts: draft.conflicts.filter(({ key }) => key !== conflict.key),
+  };
+}
+
+export function resolveAutomaticDates(
+  draft: Draft,
+  conflict: Conflict,
+  choice: "fixed" | "manual" | "recalculate",
+): Draft {
+  const current = draft.base.find(({ id }) => id === conflict.id);
+  if (!current) return draft;
+  const tasks = draft.tasks.map((task) => {
+    if (task.id !== current.id) return task;
+    if (choice === "fixed")
+      return {
+        ...task,
+        fixedStart: current.start,
+        fixedFinish: current.finish,
+      };
+    if (choice === "manual")
+      return {
+        ...task,
+        mode: "manual" as const,
+        start: current.start,
+        finish: current.finish,
+        startNoEarlierThan: undefined,
+        fixedStart: undefined,
+        fixedFinish: undefined,
+      };
+    return task;
+  });
   return {
     ...changeDraft(draft, tasks),
     conflicts: draft.conflicts.filter(({ key }) => key !== conflict.key),

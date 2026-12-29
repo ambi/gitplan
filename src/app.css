@@ -519,3 +519,79 @@ main {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.has-schedule {
+  --table-width: clamp(400px, 53vw, 690px);
+}
+.has-schedule .table-row {
+  grid-template-columns: minmax(44px, 0.5fr) minmax(100px, 2fr) repeat(
+      2,
+      minmax(78px, 1fr)
+    ) minmax(86px, 1fr);
+}
+.has-schedule .table-row > :last-child {
+  overflow: hidden;
+}
+.predecessor-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px;
+  font: inherit;
+}
+.schedule-warning {
+  color: #82590b;
+  padding-inline-start: 4px;
+}
+.schedule-editor fieldset {
+  border: 0;
+  padding: 0;
+  min-width: 0;
+}
+.schedule-editor label,
+.task-schedule-editor label {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+.schedule-editor .weekdays {
+  margin-block: 12px;
+}
+.weekdays label {
+  margin-inline-end: 10px;
+}
+.calendar-exceptions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-block: 10px;
+}
+.calendar-exceptions label {
+  display: grid;
+}
+.task-schedule-editor input[type="number"] {
+  width: 6ch;
+}
+.chart-svg [data-gesture] {
+  touch-action: none;
+}
+.chart-svg [data-gesture="move"] {
+  cursor: grab;
+}
+.resize-handle {
+  fill: #063e31;
+  cursor: ew-resize;
+}
+.link-handle {
+  fill: var(--paper);
+  stroke: #0e8066;
+  stroke-width: 2px;
+  cursor: crosshair;
+}
+@media (max-width: 680px) {
+  .has-schedule {
+    --table-width: min(310px, 100%);
+  }
+  .has-schedule .table-row {
+    grid-template-columns: 34px minmax(60px, 1fr) 49px 49px 65px;
+  }
+}

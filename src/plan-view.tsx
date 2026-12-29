@@ -14,13 +14,31 @@ import {
   useState,
 } from "react";
 import { type Language, messages } from "./messages";
+import { isoDate } from "./dates";
 import {
   orderTasks,
+  hasScheduleFields,
   type Plan,
+  type PlanSettings,
   type PlanStore,
   type Task,
   type TaskRow,
 } from "./plan";
+import {
+  calculateSchedule,
+  keepsStoredDates,
+  taskDependencies,
+  taskMode,
+} from "./schedule";
+import { encodeDependencies } from "./schedule-fields";
+import {
+  CalendarEditor,
+  parsePredecessors,
+  PredecessorInput,
+  scheduleMessages,
+  TaskScheduleEditor,
+} from "./schedule-view";
+import { workCalendar } from "./work-calendar";
 import { useWbs } from "./use-wbs";
 import { descendants, editTasks } from "./wbs";
 import { WbsPanel } from "./wbs-panel";
@@ -53,9 +71,18 @@ export function PlanView({
 }: Props) {
   const text = messages[language];
   const editText = wbsMessages[language];
+  const scheduleText = scheduleMessages[language];
   const wbs = useWbs(opened, store);
   const plan = wbs.plan;
   const [editing, setEditing] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [calendarPreview, setCalendarPreview] =
+    useState<Pick<PlanSettings, "calendar" | "anchor">>();
+  const [scheduleNotice, setScheduleNotice] = useState<string>();
+  const [dependencyError, setDependencyError] = useState<string>();
+  const ganttDrag = useRef<
+    { id: string; x: number; kind: "move" | "resize" | "link" } | undefined
+  >(undefined);
   const [selected, setSelected] = useState<string>();
   const [entry, setEntry] = useState<{
     value: string;
@@ -67,12 +94,20 @@ export function PlanView({
   const entryInput = useRef<HTMLInputElement>(null);
   const dragged = useRef<string | undefined>(undefined);
   const repository = plan.settings?.config.defaultRepository;
+  const config = calendarPreview ?? plan.settings?.config;
   const disabled =
     wbs.applying ||
     !wbs.editable ||
     wbs.draft.conflicts.length > 0 ||
-    wbs.reviewing;
+    wbs.reviewing ||
+    calendarOpen;
   const activeTask = selected ? plan.tasks.get(selected) : undefined;
+  const scheduleEditable = hasScheduleFields(plan.scheduleFields);
+
+  function closeCalendar() {
+    setCalendarOpen(false);
+    setCalendarPreview(undefined);
+  }
 
   useLayoutEffect(() => {
     if (entry) entryInput.current?.focus();
@@ -181,11 +216,146 @@ export function PlanView({
     null,
   );
   const [today] = useState(() => localToday(new Date()));
-  const tasks = useMemo(() => orderTasks(plan.tasks), [plan]);
+  const schedule = useMemo(
+    () =>
+      config
+        ? calculateSchedule(
+            plan.tasks,
+            config.calendar,
+            config.anchor.direction === "from-start"
+              ? config.anchor.date
+              : null,
+          )
+        : undefined,
+    [plan.tasks, config],
+  );
+  const tasks = useMemo(
+    () =>
+      orderTasks(plan.tasks).map((row) => {
+        if (!config?.anchor.date || config.anchor.direction !== "from-start")
+          return row;
+        const dates = schedule?.dates.get(row.task.id);
+        if (!dates && keepsStoredDates(row.task)) return row;
+        return {
+          ...row,
+          task: { ...row.task, start: dates?.start, finish: dates?.finish },
+        };
+      }),
+    [plan.tasks, config, schedule],
+  );
+  const taskIdsByWbs = useMemo(
+    () => new Map(tasks.map(({ wbs, task }) => [wbs, task.id])),
+    [tasks],
+  );
+  const wbsByTaskId = useMemo(
+    () => new Map(tasks.map(({ wbs, task }) => [task.id, wbs])),
+    [tasks],
+  );
+  const parentIds = useMemo(
+    () => new Set(tasks.map(({ task }) => task.parent)),
+    [tasks],
+  );
+  const cyclePath = (path: string[]) =>
+    path.map((id) => plan.tasks.get(id)?.title ?? id).join(" → ");
   const geometry = useMemo(() => timeline(tasks, today), [tasks, today]);
   const dayWidth = dayWidths[scale];
   const x = (day: number) => (day - geometry.first) * dayWidth;
   const chartWidth = Math.max(x(geometry.end), width);
+
+  function updateDependencies(
+    task: Task,
+    dependencies: ReturnType<typeof taskDependencies>,
+  ) {
+    const external = taskDependencies(task).filter(
+      ({ from }) => !plan.tasks.has(from),
+    );
+    const all = [...external, ...dependencies];
+    const patched = {
+      ...task,
+      blockedBy: all.map(({ from }) => from).sort(),
+      dependencyDetails: all
+        .filter(({ type, lag }) => type !== "FS" || lag !== 0)
+        .sort((a, b) => a.from.localeCompare(b.from)),
+    };
+    const references = new Map(
+      [...plan.tasks].map(([id, issue]) => [
+        id,
+        issue.number ? issue : { ...issue, number: Number.MAX_SAFE_INTEGER },
+      ]),
+    );
+    if (
+      all.length > 50 ||
+      new TextEncoder().encode(encodeDependencies(patched, references) ?? "")
+        .length > 1024
+    ) {
+      setDependencyError(scheduleText.dependencyLimit);
+      return false;
+    }
+    setDependencyError(undefined);
+    return wbs.edit({
+      kind: "schedule",
+      id: task.id,
+      patch: {
+        blockedBy: patched.blockedBy,
+        dependencyDetails: patched.dependencyDetails,
+      },
+    });
+  }
+
+  function finishGanttDrag(clientX: number, row: number, chartX: number) {
+    const drag = ganttDrag.current;
+    ganttDrag.current = undefined;
+    if (!drag || disabled || !editing || !config) return;
+    const task = plan.tasks.get(drag.id);
+    const bar = geometry.bars.get(drag.id);
+    if (!task || !bar) return;
+    if (drag.kind === "link") {
+      const to = plan.tasks.get(tasks[row]?.task.id);
+      const destination = to ? geometry.bars.get(to.id) : undefined;
+      if (
+        !to ||
+        to.id === task.id ||
+        to.blockedBy.includes(task.id) ||
+        (to.dependencyText && !to.dependencyDetails) ||
+        !destination ||
+        chartX < x(destination.start) - 6 ||
+        chartX > x(destination.finish + 1) + 6
+      )
+        return;
+      const local = taskDependencies(to).filter(({ from }) =>
+        plan.tasks.has(from),
+      );
+      updateDependencies(to, [...local, { from: task.id, type: "FS", lag: 0 }]);
+      return;
+    }
+    const delta = Math.round((clientX - drag.x) / dayWidth);
+    if (!delta) return;
+    const manual = taskMode(task) === "manual";
+    if (drag.kind === "resize") {
+      const finish = Math.max(bar.start, bar.finish + delta);
+      const end = isoDate(finish);
+      if (!end) return;
+      const duration = Math.max(
+        1,
+        workCalendar(config.calendar).count(bar.start, finish),
+      );
+      wbs.edit({
+        kind: "schedule",
+        id: task.id,
+        patch: {
+          duration,
+          ...(manual ? { finish: end } : {}),
+        },
+      });
+      return;
+    }
+    const start = isoDate(bar.start + delta);
+    const finish = isoDate(bar.finish + delta);
+    if (!start || !finish) return;
+    const patch = manual ? { start, finish } : { startNoEarlierThan: start };
+    if (wbs.edit({ kind: "schedule", id: task.id, patch }) && !manual)
+      setScheduleNotice(scheduleText.lowerBound(start));
+  }
 
   const columns = [
     column.accessor("wbs", {
@@ -267,8 +437,84 @@ export function PlanView({
     column.accessor((row) => row.task.finish, {
       id: "finish",
       header: text.finish,
-      cell: ({ getValue }) => getValue() ?? "—",
+      cell: ({ getValue, row }) => {
+        const task = row.original.task;
+        const sources = schedule?.warnings.get(task.id);
+        const warning =
+          sources &&
+          scheduleText.manualConflict(
+            task.title,
+            sources
+              .map((source) => plan.tasks.get(source)?.title ?? source)
+              .join(", "),
+          );
+        return (
+          <>
+            {getValue() ?? "—"}
+            {warning && (
+              <span
+                className="schedule-warning"
+                role="img"
+                aria-label={warning}
+                title={warning}
+              >
+                ⚠
+              </span>
+            )}
+          </>
+        );
+      },
     }),
+    ...(plan.settings
+      ? [
+          column.display({
+            id: "predecessor",
+            header: scheduleText.predecessor,
+            cell: ({ row }) => {
+              const task = row.original.task;
+              const value = taskDependencies(task)
+                .flatMap(({ from, type, lag }) => {
+                  const wbs = wbsByTaskId.get(from);
+                  return wbs
+                    ? [
+                        `${wbs}${type}${lag > 0 ? "+" : ""}${lag ? `${lag}d` : ""}`,
+                      ]
+                    : [];
+                })
+                .join(", ");
+              if (task.dependencyText && !task.dependencyDetails)
+                return (
+                  <span
+                    className="schedule-warning"
+                    role="img"
+                    aria-label={scheduleText.invalidRemote}
+                    title={scheduleText.invalidRemote}
+                  >
+                    ⚠
+                  </span>
+                );
+              if (!editing || !plan.scheduleFields?.dependencyText)
+                return <span title={value}>{value || "—"}</span>;
+              return (
+                <PredecessorInput
+                  key={value}
+                  initial={value}
+                  label={`${task.title} · ${scheduleText.predecessor}`}
+                  disabled={disabled}
+                  onEdit={(input) => {
+                    const dependencies = parsePredecessors(input, taskIdsByWbs);
+                    if (!dependencies) {
+                      setDependencyError(scheduleText.invalidDependency);
+                      return false;
+                    }
+                    return updateDependencies(task, dependencies);
+                  }}
+                />
+              );
+            },
+          }),
+        ]
+      : []),
   ];
   const table = useReactTable({
     data: tasks,
@@ -349,7 +595,7 @@ export function PlanView({
 
   return (
     <section
-      className="plan"
+      className={plan.settings ? "plan has-schedule" : "plan"}
       aria-labelledby="plan-title"
       onKeyDown={(event) => {
         if (
@@ -412,6 +658,34 @@ export function PlanView({
           </div>
         )}
       </div>
+      {plan.settings && (
+        <div className="wbs-actions">
+          {wbs.editable && (
+            <button
+              type="button"
+              disabled={wbs.applying || wbs.reviewing || calendarOpen}
+              onClick={() => setCalendarOpen(true)}
+            >
+              {scheduleText.calendar}
+            </button>
+          )}
+          {!config?.anchor.date && (
+            <p className="secondary">{scheduleText.anchorRequired}</p>
+          )}
+        </div>
+      )}
+      {calendarOpen && (
+        <CalendarEditor
+          plan={plan}
+          language={language}
+          disabled={wbs.applying || wbs.rateBlocked}
+          onPreview={setCalendarPreview}
+          onSave={(value, original) =>
+            wbs.saveCalendar(value.calendar, value.anchor, original)
+          }
+          onClose={closeCalendar}
+        />
+      )}
       {(wbs.editable || wbs.changes.length > 0) && (
         <div className="wbs-actions wbs-toolbar">
           {wbs.editable && (
@@ -502,6 +776,40 @@ export function PlanView({
             </button>
           </div>
           <p className="secondary">{editText.instruction}</p>
+          {plan.settings && (
+            <p className="secondary">{scheduleText.dependencyHint}</p>
+          )}
+          {plan.settings && !scheduleEditable && (
+            <p className="secondary">{scheduleText.missingFields}</p>
+          )}
+          {activeTask &&
+            config &&
+            scheduleEditable &&
+            !parentIds.has(activeTask.id) && (
+              <TaskScheduleEditor
+                key={JSON.stringify([
+                  activeTask.id,
+                  activeTask.mode,
+                  activeTask.duration,
+                  activeTask.start,
+                  activeTask.finish,
+                ])}
+                task={activeTask}
+                start={
+                  schedule?.dates.get(activeTask.id)?.start ?? activeTask.start
+                }
+                finish={
+                  schedule?.dates.get(activeTask.id)?.finish ??
+                  activeTask.finish
+                }
+                calendar={config.calendar}
+                language={language}
+                disabled={disabled}
+                onEdit={(patch) =>
+                  wbs.edit({ kind: "schedule", id: activeTask.id, patch })
+                }
+              />
+            )}
           {!repository && <p className="secondary">{editText.setupRequired}</p>}
           {entry && (
             <form
@@ -558,6 +866,26 @@ export function PlanView({
         </div>
       )}
       <WbsPanel wbs={wbs} language={language} />
+      {scheduleNotice && (
+        <p role="status" className="notice">
+          {scheduleNotice}
+        </p>
+      )}
+      {dependencyError && (
+        <p role="alert" className="notice error">
+          {dependencyError}
+        </p>
+      )}
+      {wbs.rejectedCycle && (
+        <p role="alert" className="notice error">
+          {scheduleText.cycle(cyclePath(wbs.rejectedCycle))}
+        </p>
+      )}
+      {schedule?.cycles.map((path) => (
+        <p key={JSON.stringify(path)} role="alert" className="notice error">
+          {scheduleText.cycle(cyclePath(path))}
+        </p>
+      ))}
       {plan.hasDrafts && (
         <p className="notice draft-help">
           {text.draftHelp}{" "}
@@ -707,6 +1035,42 @@ export function PlanView({
                   height={(endRow - firstRow) * rowHeight}
                   style={{ left, top: firstRow * rowHeight }}
                   className="chart-svg"
+                  onPointerCancel={() => {
+                    ganttDrag.current = undefined;
+                  }}
+                  onPointerDown={(event) => {
+                    if (
+                      event.button !== 0 ||
+                      disabled ||
+                      !editing ||
+                      !(event.target instanceof SVGElement)
+                    )
+                      return;
+                    const { task, gesture } = event.target.dataset;
+                    if (
+                      !task ||
+                      (gesture !== "move" &&
+                        gesture !== "resize" &&
+                        gesture !== "link")
+                    )
+                      return;
+                    ganttDrag.current = {
+                      id: task,
+                      x: event.clientX,
+                      kind: gesture,
+                    };
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    event.preventDefault();
+                  }}
+                  onPointerUp={(event) => {
+                    const bounds = event.currentTarget.getBoundingClientRect();
+                    finishGanttDrag(
+                      event.clientX,
+                      firstRow +
+                        Math.floor((event.clientY - bounds.top) / rowHeight),
+                      left + event.clientX - bounds.left,
+                    );
+                  }}
                 >
                   <defs>
                     <marker
@@ -738,23 +1102,28 @@ export function PlanView({
                       y2={(endRow - firstRow) * rowHeight}
                     />
                   )}
-                  {geometry.arrows.flatMap(({ from, to }) => {
+                  {geometry.arrows.flatMap(({ from, to, type }) => {
                     if (
                       Math.min(from.row, to.row) >= endRow ||
                       Math.max(from.row, to.row) < firstRow
                     )
                       return [];
-                    const start = x(from.finish + 1) - left;
-                    const finish = x(to.start) - left;
-                    const turn = start + 10;
-                    const target = finish - 10;
+                    const startSide = type[0] === "S" ? -1 : 1;
+                    const finishSide = type[1] === "S" ? -1 : 1;
+                    const start =
+                      x(startSide < 0 ? from.start : from.finish + 1) - left;
+                    const finish =
+                      x(finishSide < 0 ? to.start : to.finish + 1) - left;
+                    const turn = start + startSide * 10;
+                    const target = finish + finishSide * 10;
                     if (
-                      Math.max(turn, finish) < 0 ||
-                      Math.min(start, target) > width
+                      Math.max(start, turn, finish, target) < 0 ||
+                      Math.min(start, turn, finish, target) > width
                     )
                       return [];
                     const route =
-                      turn <= target
+                      startSide === -finishSide &&
+                      (target - turn) * startSide >= 0
                         ? `H${turn}V${y(to.row)}H${finish}`
                         : `H${turn}V${y(to.row) - rowHeight / 2 + 3}H${target}V${y(to.row)}H${finish}`;
                     return [
@@ -775,16 +1144,73 @@ export function PlanView({
                       x(bar.start) > left + width
                     )
                       return [];
+                    const start = x(bar.start) - left;
+                    const finish = x(bar.finish + 1) - left;
+                    const milestone = schedule?.dates.get(task.id)?.milestone;
+                    const milestoneX = finish - dayWidth / 2;
+                    const draggable = Boolean(
+                      editing &&
+                        scheduleEditable &&
+                        !disabled &&
+                        !parentIds.has(task.id) &&
+                        (taskMode(task) === "manual" ||
+                          !keepsStoredDates(task)),
+                    );
+                    const linkable =
+                      editing &&
+                      !disabled &&
+                      plan.scheduleFields?.dependencyText;
                     return [
-                      <rect
-                        className={depth ? "task-bar child-bar" : "task-bar"}
-                        key={task.id}
-                        x={x(bar.start) - left}
-                        y={y(index) - 8}
-                        rx={4}
-                        width={(bar.finish - bar.start + 1) * dayWidth}
-                        height={16}
-                      />,
+                      <g key={task.id}>
+                        {milestone ? (
+                          <rect
+                            className="task-bar milestone"
+                            data-task={task.id}
+                            data-gesture={draggable ? "move" : undefined}
+                            x={milestoneX - 6}
+                            y={y(index) - 6}
+                            width={12}
+                            height={12}
+                            transform={`rotate(45 ${milestoneX} ${y(index)})`}
+                          >
+                            <title>{scheduleText.milestone}</title>
+                          </rect>
+                        ) : (
+                          <rect
+                            className={
+                              depth ? "task-bar child-bar" : "task-bar"
+                            }
+                            data-task={task.id}
+                            data-gesture={draggable ? "move" : undefined}
+                            x={start}
+                            y={y(index) - 8}
+                            rx={4}
+                            width={finish - start}
+                            height={16}
+                          />
+                        )}
+                        {draggable && (
+                          <rect
+                            className="resize-handle"
+                            data-task={task.id}
+                            data-gesture="resize"
+                            x={finish - 5}
+                            y={y(index) - 8}
+                            width={5}
+                            height={16}
+                          />
+                        )}
+                        {linkable && (
+                          <circle
+                            className="link-handle"
+                            data-task={task.id}
+                            data-gesture="link"
+                            cx={finish + 5}
+                            cy={y(index)}
+                            r={5}
+                          />
+                        )}
+                      </g>,
                     ];
                   })}
                 </svg>

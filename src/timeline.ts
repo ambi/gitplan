@@ -1,10 +1,6 @@
+import { dateOf, dayNumber } from "./dates";
 import type { TaskRow } from "./plan";
-
-const millisecondsPerDay = 86_400_000;
-
-export function dayNumber(date: string) {
-  return Math.floor(Date.parse(`${date}T00:00:00Z`) / millisecondsPerDay);
-}
+import { taskDependencies } from "./schedule";
 
 export function localToday(now: Date) {
   return dayNumber(
@@ -12,15 +8,11 @@ export function localToday(now: Date) {
   );
 }
 
-function dateOf(day: number) {
-  return new Date(day * millisecondsPerDay);
-}
-
 function monthStart(day: number, offset = 0) {
   const date = dateOf(day);
   date.setUTCDate(1);
   date.setUTCMonth(date.getUTCMonth() + offset);
-  return date.getTime() / millisecondsPerDay;
+  return Math.floor(date.getTime() / 86_400_000);
 }
 
 export type Scale = "day" | "week" | "month";
@@ -49,9 +41,9 @@ export function timeline(rows: TaskRow[], today: number) {
   const arrows = rows.flatMap(({ task }) => {
     const to = bars.get(task.id);
     if (!to) return [];
-    return task.blockedBy.flatMap((id) => {
-      const from = bars.get(id);
-      return from ? [{ from, to }] : [];
+    return taskDependencies(task).flatMap((dependency) => {
+      const from = bars.get(dependency.from);
+      return from ? [{ from, to, type: dependency.type }] : [];
     });
   });
 
