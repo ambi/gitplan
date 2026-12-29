@@ -10,4 +10,5 @@
 | リモート issue の管理先 | なし |
 | ローカル issue の Git 管理 | 追跡しない |
 | 設計文書 | 要件は `docs/product/prd.md`、基本設計は `docs/design/basic-design.md` |
-| 局所検査、集約検査 | なし |
+| 局所検査 | `mise run test`（単体テスト）。検査の入口は [README](README.md#検査) |
+| 集約検査 | `mise run check` |

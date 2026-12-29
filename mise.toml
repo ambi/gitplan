@@ -1,2 +1,36 @@
-# 技術構成が決まったら、プロジェクトが使うツールとバージョンを指定する。
 [tools]
+bun = "1.5.0"
+"aqua:zizmorcore/zizmor" = "1.33.1"
+
+[tasks.dev]
+description = "Run the local development server"
+run = "bun src/dev.ts"
+
+[tasks.typecheck]
+run = "bun run --no-install tsc --noEmit"
+
+[tasks.lint]
+run = "bun run --no-install biome lint --error-on-warnings"
+
+[tasks."format:check"]
+run = "bun run --no-install biome format"
+
+[tasks.format]
+run = "bun run --no-install biome format --write"
+
+[tasks.test]
+run = "bun test ./src"
+
+[tasks.build]
+run = "bun build src/index.html --target=browser --production --outdir=dist"
+
+[tasks."test:browser"]
+depends = ["build"]
+run = "bun test ./tests/browser"
+
+[tasks."lint:ci"]
+run = "zizmor --offline --pedantic .github/workflows"
+
+[tasks.check]
+description = "Run the same checks as CI"
+depends = ["typecheck", "lint", "format:check", "test", "test:browser", "lint:ci"]
