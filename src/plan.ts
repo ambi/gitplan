@@ -5,6 +5,7 @@ export type Task = {
   title: string;
   number: number;
   repository: string;
+  itemId?: string;
   parent?: string;
   blockedBy: string[];
   start?: string;
@@ -54,15 +55,42 @@ export type Plan = {
   project: Project;
   tasks: ReadonlyMap<string, Task>;
   projectUrl?: string;
+  viewerId?: string;
   canInitialize: boolean;
   hasDrafts: boolean;
   availableDateFields: string[];
   settings?: { repository: string; config: PlanSettings };
 };
 
+export type IssueIdentity = Pick<Task, "id" | "number" | "repository">;
+
+export type TaskWrite =
+  | { kind: "add"; project: string; issue: string }
+  | { kind: "remove"; project: string; item: string }
+  | { kind: "rename"; issue: string; title: string }
+  | { kind: "link"; parent: string; issue: string }
+  | { kind: "unlink"; parent: string; issue: string }
+  | { kind: "orderRoot"; project: string; item: string; after?: string }
+  | {
+      kind: "orderChild";
+      parent: string;
+      issue: string;
+      after?: string;
+      before?: string;
+    };
+
 export interface PlanStore {
   listProjects(organization: string, signal?: AbortSignal): Promise<Project[]>;
   readPlan(project: Project, signal?: AbortSignal): Promise<Plan>;
+  createIssue(task: Task, signal?: AbortSignal): Promise<IssueIdentity>;
+  findCreatedIssue(
+    task: Task,
+    signal?: AbortSignal,
+  ): Promise<IssueIdentity | undefined>;
+  writeTask(
+    change: TaskWrite,
+    signal?: AbortSignal,
+  ): Promise<{ itemId: string; parent?: string; title?: string } | undefined>;
   previewSetup(
     project: Project,
     repository: string,

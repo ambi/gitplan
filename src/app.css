@@ -469,3 +469,53 @@ main {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.wbs-toolbar,
+.wbs-editor,
+.wbs-panel {
+  margin: 0 1.25rem 0.75rem;
+}
+
+.wbs-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.plan .wbs-actions p {
+  margin: 0;
+}
+
+.plan .wbs-editor > p {
+  margin: 0.5rem 0;
+}
+
+.wbs-panel {
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+
+.wbs-panel ul {
+  max-height: 15rem;
+  overflow: auto;
+}
+
+.task-edit {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  border-color: transparent;
+  padding-block: 0.125rem;
+  text-align: start;
+}
+
+.plan .task-edit span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
