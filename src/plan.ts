@@ -11,11 +11,52 @@ export type Task = {
   finish?: string;
 };
 
-export type Plan = { project: Project; tasks: ReadonlyMap<string, Task> };
+export type PlanSettings = {
+  version: 1;
+  projectId: string;
+  calendar: { weekdays: number[]; holidays: string[]; workingDays: string[] };
+  anchor: { direction: "from-start" | "from-finish"; date: string | null };
+  defaultRepository: string;
+};
+
+export type SetupField = {
+  name: string;
+  dataType: "DATE" | "NUMBER" | "TEXT" | "SINGLE_SELECT";
+  options?: readonly string[];
+};
+
+export type SetupPreview = {
+  project: Project;
+  repository: string;
+  branch: string;
+  path: string;
+  file: { contents: string; create: boolean };
+  readmeLine: string | null;
+  fields: readonly SetupField[];
+  reusedDates: string[];
+};
+
+export type Plan = {
+  project: Project;
+  tasks: ReadonlyMap<string, Task>;
+  projectUrl?: string;
+  canInitialize: boolean;
+  hasDrafts: boolean;
+  settings?: { repository: string; config: PlanSettings };
+};
 
 export interface PlanStore {
   listProjects(organization: string, signal?: AbortSignal): Promise<Project[]>;
   readPlan(project: Project, signal?: AbortSignal): Promise<Plan>;
+  previewSetup(
+    project: Project,
+    repository: string,
+    signal?: AbortSignal,
+  ): Promise<SetupPreview>;
+  initializePlan(
+    preview: SetupPreview,
+    signal?: AbortSignal,
+  ): Promise<NonNullable<Plan["settings"]>>;
 }
 
 export type TaskRow = { task: Task; wbs: string; depth: number };

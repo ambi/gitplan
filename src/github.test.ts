@@ -135,3 +135,53 @@ test("権限で伏せられた項目があれば、不完全な計画を表示�
     kind: "permissions",
   });
 });
+
+test("PLN-2: 確認後に必要なフィールドが増えたら書き込み前に止める", async () => {
+  const pageInfo = { hasNextPage: false, endCursor: null };
+  let fields = [{ name: "Start date", dataType: "DATE" }];
+  const writes: string[] = [];
+  const store = createGitHubStore("fixture-token", async (_url, init) => {
+    const { query, variables } = JSON.parse(String(init.body));
+    if (query.includes("ProjectSetup(")) {
+      return Response.json({
+        data: {
+          node: {
+            viewerCanUpdate: true,
+            readme: "",
+            fields: { nodes: fields, pageInfo },
+          },
+        },
+      });
+    }
+    if (query.includes("SettingsRepository(")) {
+      return Response.json({
+        data: {
+          repository: {
+            nameWithOwner: "org/settings",
+            viewerPermission: "WRITE",
+            defaultBranchRef: { name: "main", target: { oid: "base-commit" } },
+          },
+        },
+      });
+    }
+    if (query.includes("SettingsFile(")) {
+      expect(variables.expression).toBe("base-commit:.gitplan/P1/plan.json");
+      return Response.json({ data: { repository: { object: null } } });
+    }
+    writes.push(query);
+    throw new Error("unexpected request");
+  });
+
+  const preview = await store.previewSetup(project, "org/settings");
+  expect(preview.reusedDates).toEqual(["Start date"]);
+  expect(preview.fields).toContainEqual({
+    name: "Target date",
+    dataType: "DATE",
+  });
+  fields = [];
+
+  await expect(store.initializePlan(preview)).rejects.toMatchObject({
+    kind: "setupChanged",
+  });
+  expect(writes).toEqual([]);
+});

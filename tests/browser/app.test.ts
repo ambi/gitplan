@@ -11,6 +11,17 @@ const fixture = `
   };
   const project = { id: "project", title: "Release plan", number: 7 };
   const count = new URL(location.href).searchParams.has("large") ? 1000 : 101;
+  const endPage = { hasNextPage: false, endCursor: null };
+  const setupScenario = new URL(location.href).searchParams.has("setup");
+  const settingsPath = ".gitplan/project/plan.json";
+  let setupReadme = "Existing team notes";
+  let settingsFile = null;
+  let loseFieldResponse = true;
+  const fields = [
+    { name: "Start date", dataType: "DATE" },
+    { name: "Target date", dataType: "DATE" },
+  ];
+  window.setupWrites = [];
   window.requests = [];
   window.fetch = async (url, init) => {
     window.requests.push({ url, redirect: init.redirect, credentials: init.credentials });
@@ -25,6 +36,71 @@ const fixture = `
       return Response.json({ data: { [owner]: { projectsV2: {
         nodes: [project], pageInfo: { hasNextPage: false, endCursor: null },
       } } } });
+    }
+    if (setupScenario) {
+      if (query.includes("ProjectSetup(")) {
+        return Response.json({ data: { node: {
+          viewerCanUpdate: !token.endsWith("reader"),
+          readme: setupReadme,
+          fields: { nodes: fields, pageInfo: endPage },
+        } } });
+      }
+      if (query.includes("SettingsRepository(")) {
+        if (variables.owner !== "octo" || variables.name !== "plan") {
+          return Response.json({ errors: [{ type: "NOT_FOUND" }] });
+        }
+        return Response.json({ data: { repository: {
+          nameWithOwner: "octo/plan",
+          viewerPermission: token.endsWith("reader") ? "READ" : "WRITE",
+          defaultBranchRef: { name: "main", target: {
+            oid: settingsFile ? "saved" : "original",
+          } },
+        } } });
+      }
+      if (query.includes("SettingsFile(")) {
+        const head = settingsFile ? "saved" : "original";
+        if (variables.owner !== "octo" || variables.name !== "plan" ||
+            variables.expression !== head + ":" + settingsPath) {
+          return Response.json({ errors: [{ type: "NOT_FOUND" }] });
+        }
+        return Response.json({ data: { repository: {
+          object: settingsFile ? { __typename: "Blob", text: settingsFile, isTruncated: false } : null,
+        } } });
+      }
+      if (query.includes("SavePlanSettings(")) {
+        const { branch, expectedHeadOid, fileChanges } = variables.input;
+        if (settingsFile || branch.repositoryNameWithOwner !== "octo/plan" ||
+            branch.refName !== "refs/heads/main" || expectedHeadOid !== "original" ||
+            fileChanges.additions[0].path !== settingsPath) {
+          throw new Error("The commit must target the branch and head read in the preceding query");
+        }
+        settingsFile = atob(fileChanges.additions[0].contents);
+        window.setupWrites.push("file");
+        return Response.json({ data: { createCommitOnBranch: { commit: { oid: "saved" } } } });
+      }
+      if (query.includes("AddPlanField(")) {
+        const { projectId, name, dataType, singleSelectOptions } = variables.input;
+        if (projectId !== project.id || fields.some((field) => field.name === name)) {
+          throw new Error("The field already exists or belongs to a different project");
+        }
+        fields.push({ name, dataType, options: singleSelectOptions });
+        window.setupWrites.push(name);
+        if (loseFieldResponse) {
+          loseFieldResponse = false;
+          throw new TypeError("The server saved the field but the response was lost");
+        }
+        return Response.json({ data: { createProjectV2Field: { projectV2Field: { name } } } });
+      }
+      if (query.includes("SavePlanReadme(")) {
+        const { readme, projectId } = variables.input;
+        if (projectId !== project.id || !readme.startsWith("Existing team notes") ||
+            !readme.endsWith("octo/plan/" + settingsPath + String.fromCharCode(96))) {
+          throw new Error("The existing README and the approved settings location must be preserved");
+        }
+        setupReadme = readme;
+        window.setupWrites.push("readme");
+        return Response.json({ data: { updateProjectV2: { projectV2: { id: projectId } } } });
+      }
     }
     const first = Number(variables.after || 0);
     const end = Math.min(first + 100, count);
@@ -47,9 +123,12 @@ const fixture = `
       });
     }
     if (end === count) nodes.push({ type: "DRAFT_ISSUE" }, { type: "PULL_REQUEST" });
-    return Response.json({ data: { node: { items: {
-      nodes, pageInfo: { hasNextPage: end < count, endCursor: String(end) },
-    } } } });
+    return Response.json({ data: { node: {
+      readme: setupScenario ? setupReadme : "",
+      viewerCanUpdate: setupScenario && !token.endsWith("reader"),
+      url: "https://github.com/users/octo/projects/7",
+      items: { nodes, pageInfo: { hasNextPage: end < count, endCursor: String(end) } },
+    } } });
   };
 `;
 
@@ -331,5 +410,86 @@ test("1,000 行でスクロールと表示単位の変更を 100 ミリ秒以内
     expect(results.last).toBe("1001");
     expect(results.maxScroll).toBeLessThanOrEqual(100);
     expect(results.maxScale).toBeLessThanOrEqual(100);
+  });
+}, 15_000);
+
+test("PLN-2: 了承後に設定を保存し、応答が失われたあとも重複せずに再試行できる", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?setup", url));
+    const click = (label: string) =>
+      view.evaluate(`Array.from(document.querySelectorAll("button"))
+        .find(button => button.textContent.trim() === ${JSON.stringify(label)})?.click()`);
+    const openPlan = async (token: string) => {
+      await connect(view, token);
+      await expect
+        .poll(() => view.evaluate('document.querySelector("h2")?.textContent'))
+        .toBe("Select a project");
+      await click("Open project");
+      await expect
+        .poll(() => view.evaluate('document.querySelector("h2")?.textContent'))
+        .toBe("Release plan");
+    };
+    await openPlan("writer");
+    expect(
+      await view.evaluate('document.querySelector(".draft-help")?.textContent'),
+    ).toContain("Convert to issue");
+    await click("Set up plan");
+    await view.evaluate(`(() => {
+      const input = document.querySelector("#setup-repository");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "octo/plan");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await click("Preview changes");
+    await expect
+      .poll(() =>
+        view.evaluate('document.querySelector(".setup-preview")?.textContent'),
+      )
+      .toContain("Approve and save to GitHub");
+    const preview = await view.evaluate(
+      'document.querySelector(".setup-preview").textContent',
+    );
+    expect(preview).toContain("Start date, Target date");
+    expect(preview).toContain("octo/plan/.gitplan/project/plan.json");
+    expect(preview).toContain("GP Mode");
+    expect(await view.evaluate("window.setupWrites")).toEqual([]);
+
+    await click("Approve and save to GitHub");
+    await expect
+      .poll(() =>
+        view.evaluate('document.querySelector("[role=alert]")?.textContent'),
+      )
+      .toContain("GP Dependencies");
+    expect(await view.evaluate("window.setupWrites")).toEqual([
+      "file",
+      "GP Dependencies",
+    ]);
+
+    await click("Retry saving");
+    await expect
+      .poll(() =>
+        view.evaluate('document.querySelector("[role=status]")?.textContent'),
+      )
+      .toBe("Plan setup was saved.");
+    const writes = [
+      "file",
+      "GP Dependencies",
+      "GP Duration",
+      "GP Progress",
+      "GP Mode",
+      "GP Constraint",
+      "GP Deadline",
+      "GP Actual Finish",
+      "readme",
+    ];
+    expect(await view.evaluate("window.setupWrites")).toEqual(writes);
+
+    await click("Remove token and disconnect");
+    await openPlan("reader");
+    expect(
+      await view.evaluate(
+        'document.querySelector(".plan-heading")?.textContent',
+      ),
+    ).toContain("Shared settings · octo/plan");
+    expect(await view.evaluate("window.setupWrites")).toEqual(writes);
   });
 }, 15_000);

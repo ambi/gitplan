@@ -1,0 +1,133 @@
+import { type ReactNode, type RefObject, useState } from "react";
+import type { Messages } from "./messages";
+import type { SetupPreview } from "./plan";
+
+type Props = {
+  text: Messages;
+  headingRef: RefObject<HTMLHeadingElement | null>;
+  preview: SetupPreview | null;
+  feedback: ReactNode;
+  pending: boolean;
+  onPreview: (repository: string) => void;
+  onSave: () => void;
+  onEdit: () => void;
+  onBack: () => void;
+};
+
+export function SetupView({
+  text,
+  headingRef,
+  preview,
+  feedback,
+  pending,
+  onPreview,
+  onSave,
+  onEdit,
+  onBack,
+}: Props) {
+  const [repository, setRepository] = useState("");
+
+  return (
+    <section className="setup-card">
+      <button
+        type="button"
+        className="back quiet"
+        disabled={pending}
+        onClick={onBack}
+      >
+        ← {text.setupBack}
+      </button>
+      <h2 ref={headingRef} tabIndex={-1}>
+        {text.setup}
+      </h2>
+      {feedback}
+      {preview ? (
+        <div className="form setup-preview">
+          <p>
+            <strong>{preview.project.title}</strong>
+          </p>
+          {preview.reusedDates.length > 0 && (
+            <div>
+              <h3>{text.setupReuseDates}</h3>
+              <p>{preview.reusedDates.join(", ")}</p>
+            </div>
+          )}
+          {preview.fields.length > 0 && (
+            <div>
+              <h3>{text.setupNewFields}</h3>
+              <ul>
+                {preview.fields.map(({ name, dataType, options }) => (
+                  <li key={name}>
+                    <code>{name}</code> · {dataType}
+                    {options && ` (${options.join(", ")})`}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div>
+            <h3>
+              {preview.file.create ? text.setupFile : text.setupExistingFile}
+            </h3>
+            <p>
+              <code>
+                {preview.repository}/{preview.path}
+              </code>{" "}
+              · <code>{preview.branch}</code>
+            </p>
+            <pre>{preview.file.contents}</pre>
+          </div>
+          {preview.readmeLine && (
+            <div>
+              <h3>{text.setupReadme}</h3>
+              <pre>{preview.readmeLine}</pre>
+            </div>
+          )}
+          <button
+            type="button"
+            className="primary"
+            disabled={pending}
+            onClick={onSave}
+          >
+            {pending
+              ? text.setupSaving
+              : feedback
+                ? text.setupRetry
+                : text.setupSave}
+          </button>
+          <button type="button" disabled={pending} onClick={onEdit}>
+            {text.setupEdit}
+          </button>
+        </div>
+      ) : (
+        <form
+          className="form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            onPreview(repository.trim());
+          }}
+        >
+          <p className="secondary">{text.setupIntro}</p>
+          <div className="field">
+            <label htmlFor="setup-repository">{text.setupRepository}</label>
+            <input
+              id="setup-repository"
+              type="text"
+              value={repository}
+              required
+              disabled={pending}
+              spellCheck={false}
+              autoCapitalize="off"
+              aria-describedby="setup-permissions"
+              onChange={(event) => setRepository(event.currentTarget.value)}
+            />
+            <small id="setup-permissions">{text.setupPermissions}</small>
+          </div>
+          <button type="submit" className="primary" disabled={pending}>
+            {text.setupPreview}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}

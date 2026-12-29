@@ -25,10 +25,19 @@ type Props = {
   plan: Plan;
   language: Language;
   headingRef: RefObject<HTMLHeadingElement | null>;
+  setupSaved: boolean;
+  onSetup: () => void;
   onBack: () => void;
 };
 
-export function PlanView({ plan, language, headingRef, onBack }: Props) {
+export function PlanView({
+  plan,
+  language,
+  headingRef,
+  setupSaved,
+  onSetup,
+  onBack,
+}: Props) {
   const text = messages[language];
   const [scale, setScale] = useState<Scale>("week");
   const [left, setLeft] = useState(0);
@@ -174,6 +183,17 @@ export function PlanView({ plan, language, headingRef, onBack }: Props) {
             {plan.project.title}
           </h2>
           <p className="secondary">{text.taskCount(tasks.length)}</p>
+          {plan.settings && (
+            <p className="secondary">
+              {text.setupShared(plan.settings.repository)}
+            </p>
+          )}
+          {setupSaved && <p role="status">{text.setupSuccess}</p>}
+          {!plan.settings && plan.canInitialize && (
+            <button type="button" onClick={onSetup}>
+              {text.setup}
+            </button>
+          )}
         </div>
         {tasks.length > 0 && (
           <div className="chart-controls">
@@ -201,6 +221,25 @@ export function PlanView({ plan, language, headingRef, onBack }: Props) {
           </div>
         )}
       </div>
+      {plan.hasDrafts && (
+        <p className="notice draft-help">
+          {text.draftHelp}{" "}
+          {plan.projectUrl?.startsWith("https://github.com/") && (
+            <>
+              <a href={plan.projectUrl} target="_blank" rel="noreferrer">
+                {text.projectOnGitHub}
+              </a>{" "}
+            </>
+          )}
+          <a
+            href={`https://docs.github.com/${language}/issues/planning-and-tracking-with-projects/managing-items-in-your-project/converting-draft-issues-to-issues`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            {text.draftGuide}
+          </a>
+        </p>
+      )}
       {tasks.length === 0 ? (
         <p className="notice">{text.emptyPlan}</p>
       ) : (
