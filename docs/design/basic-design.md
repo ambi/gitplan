@@ -44,14 +44,16 @@ GitHub 以外に対応するときは、PlanStore の実装を追加します。
 | 言語 | TypeScript | 画面と日程計算を同じ型で書ける |
 | 画面 | React | 表やドラッグ操作の部品と情報が多い。Svelte は出力が小さいが、部品の選択肢が少ない |
 | 実行環境、パッケージ管理 | Bun | テストとビルドも同じ道具でそろえられる |
-| ビルド | Bun のバンドラー | 静的ファイルを出力できる。Vite は道具が増えるので採らない |
+| ビルド | Bun のバンドラー | HTML と外部 JavaScript を静的ファイルとして出力し、HTML の Content Security Policy を保持できる |
+| 型検査、lint、整形 | TypeScript の `tsc`、Biome | `tsc` で型を確かめ、Biome 一つで lint と整形を行う |
+| 開発環境、CI | mise、GitHub Actions | Bun と zizmor は `mise.toml`、パッケージ依存は `bun.lock` で固定し、手元と CI で `mise run check` を実行する |
 | 表 | TanStack Table と TanStack Virtual | 見た目と操作を自分で決められ、1,000 行を仮想化できる |
 | ガントチャート | SVG で自作し、表と同じ行の仮想化を使う | 使いやすさを最優先にするので、操作を制約されないようにする。[DHTMLX Gantt](https://github.com/DHTMLX/gantt) は、自動スケジュールとクリティカルパスが有料版の機能 |
 | ブラウザ内の保存 | IndexedDB | 500 タスクのキャッシュと未反映の編集を保存できる |
 | GitHub の呼び出し | GraphQL。ファイルの操作も含めて 1 つの方式にそろえる | sub-issue、依存関係、Project をまとめて取得できる |
 | テスト | `bun test`（計算、変換、画面の部品は happy-dom）、`Bun.WebView` の Chrome バックエンド（ブラウザでの操作） | Vitest と Playwright は道具が増えるので採らない。`Bun.WebView` は実験的な API なので、Bun のバージョンを固定し、操作を補助関数にまとめる。Firefox と Safari は手で確かめる |
 
-自作のガントチャートは、開発の手間が最も大きい部分です。使い捨ての試作では、1,000 行でも UX-4 の 0.1 秒に収まりました（[実測の結果](measurements.md#ガントチャートの描画)）。開発ツールのバージョンは、実装の最初の issue で `mise.toml` に指定します。
+自作のガントチャートは、開発の手間が最も大きい部分です。使い捨ての試作では、1,000 行でも UX-4 の 0.1 秒に収まりました（[実測の結果](measurements.md#ガントチャートの描画)）。開発環境の準備と検査の手順は [README](../../README.md) に記載しています。
 
 ## データの置き場所
 
