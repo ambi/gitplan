@@ -935,6 +935,13 @@ test("CAL-1、SCH-1、DEP-1、DEP-2: 稼働日とラグを表に反映し、確�
         ["finish", "c", { date: "2027-01-08" }],
       ]);
 
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector(".wbs-toolbar [role=status]")?.textContent',
+        ),
+      )
+      .toBe("No pending changes.");
     await view.evaluate(`(() => {
       window.changeSchedule("b", { start: { date: "2027-01-15" }, finish: { date: "2027-01-15" } });
       window.refreshWbs();
