@@ -2,6 +2,16 @@ import { isDate } from "./dates";
 import type { Dependency, IssueIdentity, Task } from "./plan";
 
 export const dependencyTypes = ["FS", "SS", "FF", "SF"] as const;
+export const constraintProperties = {
+  "start>=": "startNoEarlierThan",
+  "start<=": "startNoLaterThan",
+  "finish>=": "finishNoEarlierThan",
+  "finish<=": "finishNoLaterThan",
+  "start=": "fixedStart",
+  "finish=": "fixedFinish",
+} as const;
+
+const constraintKeys = Object.values(constraintProperties);
 export const scheduleProperties = [
   "start",
   "finish",
@@ -9,9 +19,12 @@ export const scheduleProperties = [
   "duration",
   "blockedBy",
   "dependencyDetails",
-  "startNoEarlierThan",
-  "fixedStart",
-  "fixedFinish",
+  ...constraintKeys,
+  "deadline",
+  "progress",
+  "actualFinish",
+  "status",
+  "assignees",
 ] as const;
 export type ScheduleProperty = (typeof scheduleProperties)[number];
 
@@ -88,24 +101,22 @@ export function encodeDependencies(
   return tokens.sort().join("; ") || undefined;
 }
 
+function constraintToken(entry: string) {
+  const match = /^(start|finish)(>=|<=|=)(\d{4}-\d{2}-\d{2})$/.exec(
+    entry.trim(),
+  );
+  if (!match || !isDate(match[3])) return undefined;
+  const operator =
+    `${match[1]}${match[2]}` as keyof typeof constraintProperties;
+  return [constraintProperties[operator], match[3]] as const;
+}
+
 export function decodeConstraints(text?: string) {
-  const constraints: Pick<
-    Task,
-    "startNoEarlierThan" | "fixedStart" | "fixedFinish"
-  > = {
-    startNoEarlierThan: undefined,
-    fixedStart: undefined,
-    fixedFinish: undefined,
-  };
+  const constraints: Partial<Pick<Task, (typeof constraintKeys)[number]>> = {};
+  for (const key of constraintKeys) constraints[key] = undefined;
   for (const entry of text?.split(";") ?? []) {
-    const match = /^(start|finish)(>=|=)(\d{4}-\d{2}-\d{2})$/.exec(
-      entry.trim(),
-    );
-    if (!match || !isDate(match[3])) continue;
-    if (match[1] === "start") {
-      if (match[2] === "=") constraints.fixedStart = match[3];
-      else constraints.startNoEarlierThan = match[3];
-    } else if (match[2] === "=") constraints.fixedFinish = match[3];
+    const token = constraintToken(entry);
+    if (token) constraints[token[0]] = token[1];
   }
   return constraints;
 }
@@ -115,13 +126,13 @@ export function encodeConstraints(task: Task) {
     task.constraintText
       ?.split(";")
       .map((part) => part.trim())
-      .filter(
-        (part) =>
-          part && !/^(?:start>=|start=|finish=)\d{4}-\d{2}-\d{2}$/.test(part),
-      ) ?? [];
-  if (task.startNoEarlierThan)
-    retained.push(`start>=${task.startNoEarlierThan}`);
-  if (task.fixedStart) retained.push(`start=${task.fixedStart}`);
-  if (task.fixedFinish) retained.push(`finish=${task.fixedFinish}`);
+      .filter((part) => part && !constraintToken(part)) ?? [];
+  for (const [operator, key] of Object.entries(constraintProperties)) {
+    if (task[key]) retained.push(`${operator}${task[key]}`);
+  }
   return retained.join("; ") || undefined;
+}
+
+export function constraintsChanged(task: Task, previous: Task) {
+  return constraintKeys.some((key) => task[key] !== previous[key]);
 }

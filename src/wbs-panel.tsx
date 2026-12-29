@@ -4,6 +4,7 @@ import { scheduleMessages } from "./schedule-view";
 import { taskDependencies, taskMode } from "./schedule";
 import type { Task } from "./plan";
 import type { useWbs } from "./use-wbs";
+import { trackingMessages } from "./tracking-view";
 import { wbsMessages } from "./wbs-messages";
 
 export function WbsPanel({
@@ -16,13 +17,27 @@ export function WbsPanel({
   const text = wbsMessages[language];
   const general = messages[language];
   const schedule = scheduleMessages[language];
+  const tracking = trackingMessages[language];
   const problem = (error: NonNullable<typeof wbs.problem>) =>
     error instanceof GitHubError ? general.errors[error.kind] : text[error];
   const taskTitle = (id?: string) =>
     id ? (wbs.plan.tasks.get(id)?.title ?? id) : text.root;
-  const describeSchedule = (task: Task) =>
+  const describeSchedule = (task: Task, previous?: Task) =>
     [
-      taskMode(task) === "manual" ? schedule.manual : schedule.auto,
+      schedule[taskMode(task)],
+      task.status !== previous?.status ? tracking[task.status ?? "open"] : "",
+      task.actualFinish !== previous?.actualFinish
+        ? `${tracking.actualFinish} ${task.actualFinish ?? "—"}`
+        : "",
+      task.progress !== previous?.progress
+        ? `${tracking.progress} ${task.progress ?? 0}%`
+        : "",
+      JSON.stringify(task.assignees) !== JSON.stringify(previous?.assignees)
+        ? `${tracking.assignees} ${task.assignees?.map(({ login }) => `@${login}`).join(", ") || "—"}`
+        : "",
+      task.deadline !== previous?.deadline
+        ? `${schedule.deadline} ${task.deadline ?? "—"}`
+        : "",
       [task.start, task.finish].filter(Boolean).join(" – "),
       task.duration === undefined
         ? ""
@@ -30,7 +45,19 @@ export function WbsPanel({
       task.startNoEarlierThan
         ? schedule.lowerBound(task.startNoEarlierThan)
         : "",
-      [task.fixedStart, task.fixedFinish].filter(Boolean).join(" – "),
+      ...Object.entries(schedule.constraints).flatMap(([key, label]) => {
+        if (key === "startNoEarlierThan") return [];
+        const property = key as keyof typeof schedule.constraints;
+        return task[property] !== previous?.[property]
+          ? [`${label} ${task[property] ?? "—"}`]
+          : [];
+      }),
+      task.fixedStart !== previous?.fixedStart
+        ? `${schedule.fixedStart} ${task.fixedStart ?? "—"}`
+        : "",
+      task.fixedFinish !== previous?.fixedFinish
+        ? `${schedule.fixedFinish} ${task.fixedFinish ?? "—"}`
+        : "",
       taskDependencies(task)
         .map(
           ({ from, type, lag }) =>
@@ -165,7 +192,8 @@ export function WbsPanel({
                     text.renameChange(previous?.title ?? "", task.title),
                   parent: () =>
                     text.parentChange(task.title, taskTitle(task.parent)),
-                  schedule: () => `${task.title} · ${describeSchedule(task)}`,
+                  schedule: () =>
+                    `${task.title} · ${describeSchedule(task, previous)}`,
                 };
                 return <li key={`${kind}:${task.id}`}>{message[kind]()}</li>;
               })}

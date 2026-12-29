@@ -56,6 +56,9 @@ export function workCalendar(calendar: PlanSettings["calendar"]) {
   return {
     shift,
     onOrAfter: (day: number) => shift(day - 1, 1),
+    onOrBefore: (day: number) => shift(day + 1, -1),
+    difference: (start: number, finish: number) =>
+      through(finish) - through(start),
     count: (start: number, finish: number) =>
       Math.max(0, through(finish) - through(start - 1)),
   };

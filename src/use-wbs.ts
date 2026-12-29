@@ -51,28 +51,28 @@ function taskMap(tasks: Draft["tasks"]) {
 function plannedTasks(draft: Draft, plan: Plan) {
   const config = plan.settings?.config;
   const fields = plan.scheduleFields;
-  if (
-    !config?.anchor.date ||
-    config.anchor.direction !== "from-start" ||
-    !hasScheduleFields(fields)
-  )
-    return draft.tasks;
-  const result = calculateSchedule(
-    taskMap(draft.tasks),
-    config.calendar,
-    config.anchor.date,
-  );
+  const result =
+    config?.anchor.date && hasScheduleFields(fields)
+      ? calculateSchedule(taskMap(draft.tasks), config.calendar, config.anchor)
+      : undefined;
   const parents = new Set(draft.tasks.map(({ parent }) => parent));
-  return draft.tasks.map((task) => {
-    const dates = result.dates.get(task.id);
+  return draft.tasks.map((source) => {
+    const task =
+      !source.status && source.actualFinish && fields?.actualFinish
+        ? { ...source, actualFinish: undefined }
+        : source;
+    const dates = result?.dates.get(task.id);
     if (!dates || (keepsStoredDates(task) && !parents.has(task.id)))
       return task;
-    const mode = taskMode(task);
     return {
       ...task,
-      mode,
+      mode:
+        task.mode ??
+        (config?.anchor.direction === "from-finish" && !task.number
+          ? "alap"
+          : taskMode(task)),
       start: dates.start,
-      finish: dates.finish,
+      finish: task.status === "completed" ? task.finish : dates.finish,
       duration: parents.has(task.id) ? task.duration : (task.duration ?? 1),
     };
   });

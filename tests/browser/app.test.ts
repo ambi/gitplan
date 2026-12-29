@@ -15,6 +15,7 @@ const fixture = `
   const scenario = new URL(location.href).searchParams;
   const setupScenario = scenario.has("setup");
   const scheduleScenario = scenario.has("schedule");
+  const trackingScenario = scenario.has("tracking");
   const wbsScenario = scenario.has("wbs") || scheduleScenario;
   const issues = [
     { id: "a", number: 1, title: "Preparation" },
@@ -57,7 +58,7 @@ const fixture = `
     fields.push(
       { id: "duration", name: "Duration (workdays)", dataType: "NUMBER" },
       { id: "mode", name: "GP Mode", dataType: "SINGLE_SELECT",
-        options: [{ id: "m-auto", name: "asap" }, { id: "m-manual", name: "manual" }] },
+        options: [{ id: "m-auto", name: "asap" }, { id: "m-late", name: "alap" }, { id: "m-manual", name: "manual" }] },
       { id: "dependencyText", name: "GP Dependencies", dataType: "TEXT" },
       { id: "constraintText", name: "GitPlan Schedule Constraints", dataType: "TEXT" },
     );
@@ -66,6 +67,25 @@ const fixture = `
     issues[2].schedule = { mode: { name: "asap" }, duration: { number: 0 } };
     window.changeSchedule = (id, value) => Object.assign(issues.find(issue => issue.id === id).schedule, value);
     window.scheduleWrites = [];
+    if (trackingScenario) {
+      fields.push(
+        { id: "progress", name: "Progress (%)", dataType: "NUMBER" },
+        { id: "actualFinish", name: "Actual Finish", dataType: "DATE" },
+        { id: "deadline", name: "Deadline", dataType: "DATE" },
+      );
+      issues[0].bodyText = "Details <em>as text</em>";
+      issues[1].state = "CLOSED";
+      issues[1].stateReason = "COMPLETED";
+      issues[1].closedAt = "2027-01-11T01:20:00Z";
+      issues[1].schedule.start = { date: "2027-01-08" };
+      issues[2].predecessors = ["b"];
+      window.cancelPublish = () => {
+        issues[2].state = "CLOSED";
+        issues[2].stateReason = "NOT_PLANNED";
+        window.refreshWbs();
+      };
+      schedulingSettings.anchor.date = "2027-01-08";
+    }
     if (scenario.has("gantt")) {
       schedulingSettings.anchor.date = "2027-01-08";
       schedulingSettings.calendar.holidays = ["2027-01-11"];
@@ -129,6 +149,10 @@ const fixture = `
         issues.push({ id: "new", number: 4, title, body });
         throw new TypeError("The issue was saved but the response was lost");
       }
+      if (trackingScenario && query.includes("AssignableUsers(")) {
+        const nodes = variables.login === "dev" ? [{ id: "user", login: "dev" }] : [];
+        return response({ repository: { assignableUsers: { nodes } } });
+      }
       if (query.includes("WbsWriteTask(")) {
         const input = variables.input;
         if (scheduleScenario && query.includes("addBlockedBy(")) {
@@ -140,10 +164,24 @@ const fixture = `
         if (scheduleScenario && query.includes("updateProjectV2ItemFieldValue(")) {
           const issue = issues.find(issue => "item-" + issue.id === input.itemId);
           const value = input.fieldId === "mode"
-            ? { name: input.value.singleSelectOptionId === "m-auto" ? "asap" : "manual" } : input.value;
+            ? { name: ({ "m-auto": "asap", "m-late": "alap", "m-manual": "manual" })[input.value.singleSelectOptionId] } : input.value;
           issue.schedule[input.fieldId] = value;
           window.scheduleWrites.push([input.fieldId, issue.id, input.value]);
           return response({ updateProjectV2ItemFieldValue: { projectV2Item: { id: input.itemId } } });
+        }
+        if (trackingScenario && query.includes("clearProjectV2ItemFieldValue(")) {
+          const issue = issues.find(issue => "item-" + issue.id === input.itemId);
+          delete issue.schedule[input.fieldId];
+          window.scheduleWrites.push(["clear", issue.id, input.fieldId]);
+          return response({ clearProjectV2ItemFieldValue: { projectV2Item: { id: input.itemId } } });
+        }
+        if (trackingScenario && (query.includes("closeIssue(") || query.includes("reopenIssue("))) {
+          const issue = issues.find(({ id }) => id === input.issueId);
+          const operation = query.includes("reopenIssue(") ? "reopenIssue" : "closeIssue";
+          issue.state = operation === "reopenIssue" ? "OPEN" : "CLOSED";
+          issue.stateReason = issue.state === "CLOSED" ? input.stateReason : null;
+          window.scheduleWrites.push([operation, issue.id]);
+          return response({ [operation]: { issue: { id: issue.id } } });
         }
         if (query.includes("addProjectV2ItemById(")) {
           membership.push(input.contentId);
@@ -152,8 +190,14 @@ const fixture = `
           return response({ addProjectV2ItemById: { item: { id: "item-" + input.contentId, content: node(issue) } } });
         }
         if (query.includes("updateIssue(")) {
-          issues.find(({ id }) => id === input.id).title = input.title;
-          window.wbsWrites.push("rename:" + input.id);
+          const issue = issues.find(({ id }) => id === input.id);
+          if (input.assigneeIds) {
+            issue.assignees = { nodes: input.assigneeIds.map(id => ({ id, login: "dev" })) };
+            window.scheduleWrites.push(["assignees", issue.id, input.assigneeIds]);
+          } else {
+            issue.title = input.title;
+            window.wbsWrites.push("rename:" + input.id);
+          }
           return response({ updateIssue: { issue: { id: input.id } } });
         }
         if (query.includes("addSubIssue(")) {
@@ -862,7 +906,7 @@ async function setCalendar(view: Bun.WebView) {
   await clickButton(view, "Work calendar");
   await setInput(view, '.schedule-editor input[type="date"]', "2027-01-08");
   await view.evaluate(`(() => {
-    const select = document.querySelector(".schedule-editor select");
+    const select = document.querySelector(".schedule-editor select[name=holidayYear]");
     select.value = "2027";
     select.dispatchEvent(new Event("change", { bubbles: true }));
   })()`);
@@ -1043,5 +1087,171 @@ test("GNT-1: バーの移動、期間変更、依存のドラッグが表に反�
       ),
     ).toBe("2027-01-15");
     expect(await view.evaluate("window.scheduleWrites")).toEqual([]);
+  });
+});
+
+test("TRK-1〜3、EDT-3: 仮の終了日から詳細へ移動し、実績と担当者を確認して反映する", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&tracking", url));
+    await connect(view, "fixture-tracking");
+    await clickButton(view, "Open project");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "document.querySelector('.schedule-issues summary')?.textContent",
+        ),
+      )
+      .toBe("Schedule issues (1)");
+    await view.evaluate(
+      "document.querySelector('.schedule-issues summary').click()",
+    );
+    await clickButton(view, "Review");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "document.querySelector('.task-details h3')?.textContent",
+        ),
+      )
+      .toBe("Review");
+    await setInput(view, '.schedule-issues input[name="b"]', "2027-01-12");
+    await clickButton(view, "Confirm provisional finish dates");
+
+    await view.evaluate(
+      `document.querySelector('button[aria-label="Task details · Preparation"]').click()`,
+    );
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "document.querySelector('.issue-description')?.textContent",
+        ),
+      )
+      .toBe("Details <em>as text</em>");
+    expect(
+      await view.evaluate(
+        "Boolean(document.querySelector('.issue-description em'))",
+      ),
+    ).toBe(false);
+    await setInput(view, ".task-details input[placeholder]", "dev");
+    await clickButton(view, "Update assignees");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "document.querySelector('.task-details dl')?.textContent",
+        ),
+      )
+      .toContain("@dev");
+    await setInput(view, ".task-details input[type=number]", "45");
+    await clickButton(view, "Update progress");
+    await setInput(view, ".task-details input[type=date]", "2027-01-12");
+    await clickButton(view, "Complete task");
+    expect(await view.evaluate("window.scheduleWrites")).toEqual([]);
+    await clickButton(view, "Review changes");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("window.scheduleWrites"), { timeout: 15_000 })
+      .toEqual([
+        ["assignees", "a", ["user"]],
+        ["progress", "a", { number: 45 }],
+        ["actualFinish", "a", { date: "2027-01-12" }],
+        ["closeIssue", "a"],
+        ["actualFinish", "b", { date: "2027-01-12" }],
+        ["start", "c", { date: "2027-01-13" }],
+        ["finish", "c", { date: "2027-01-13" }],
+      ]);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "document.querySelector('.wbs-toolbar [role=status]')?.textContent ?? ''",
+        ),
+      )
+      .toBe("");
+    await clickButton(view, "Reopen task");
+    await clickButton(view, "Review changes");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("window.scheduleWrites.slice(-2)"), {
+        timeout: 10_000,
+      })
+      .toEqual([
+        ["reopenIssue", "a"],
+        ["clear", "a", "actualFinish"],
+      ]);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "document.querySelector('.wbs-toolbar [role=status]')?.textContent ?? ''",
+        ),
+      )
+      .toBe("");
+    await view.evaluate("window.cancelPublish()");
+    await expect
+      .poll(() =>
+        view.evaluate("document.querySelector('.cancelled-task')?.textContent"),
+      )
+      .toContain("Cancelled");
+    expect(
+      await view.evaluate(
+        "Boolean(document.querySelector('[data-task=c].task-bar'))",
+      ),
+    ).toBe(false);
+  });
+}, 30_000);
+
+test("SCH-3、SCH-5、CPM-1、EDT-3: 逆算と最遅配置を選び、休日の固定日と依存の矛盾を確認する", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule", url));
+    await connect(view, "fixture-reverse");
+    await clickButton(view, "Open project");
+    await clickButton(view, "Work calendar");
+    const select = (name: string, value: string) =>
+      view.evaluate(`(() => {
+      const select = document.querySelector('select[name="${name}"]');
+      select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await select("scheduleDirection", "from-finish");
+    await setInput(view, '.schedule-editor input[type="date"]', "2027-01-17");
+    await clickButton(view, "Preview schedule");
+    await clickButton(view, "Save calendar to GitHub");
+    await expect
+      .poll(() => view.evaluate("window.scheduleWrites[0]?.[1].anchor"))
+      .toEqual({
+        direction: "from-finish",
+        date: "2027-01-17",
+      });
+    await clickButton(view, "Edit WBS");
+    await view.evaluate("document.querySelector('[data-wbs-task=c]').click()");
+    await select("schedulingMode", "alap");
+    await clickButton(view, "Update schedule");
+    const startOf = (id: string) =>
+      view.evaluate(
+        `document.querySelector('[data-wbs-task=${id}]').closest('tr').cells[2].textContent`,
+      );
+    await expect.poll(() => startOf("c")).toBe("2027-01-15");
+
+    await view.evaluate("document.querySelector('[data-wbs-task=b]').click()");
+    await select("fixedDate", "fixedStart");
+    await setInput(
+      view,
+      '.task-schedule-editor input[type="date"]',
+      "2027-01-09",
+    );
+    await clickButton(view, "Update schedule");
+    await setInput(view, 'input[aria-label="Review · Predecessors"]', "1FS");
+    await expect.poll(() => startOf("b")).toBe("2027-01-09");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "document.querySelector('.schedule-issues')?.textContent",
+        ),
+      )
+      .toContain("Dependency on Preparation requires 1 more workdays.");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "Boolean(document.querySelector('[data-task=a].critical-bar'))",
+        ),
+      )
+      .toBe(true);
   });
 });

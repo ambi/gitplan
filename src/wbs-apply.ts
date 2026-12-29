@@ -6,6 +6,7 @@ import type {
   TaskWrite,
 } from "./plan";
 import {
+  constraintsChanged,
   decodeConstraints,
   encodeConstraints,
   encodeDependencies,
@@ -161,6 +162,22 @@ export function nextTaskWrite(
         write: { kind: "link", parent: task.parent, issue: task.id },
       };
     }
+    if (previous && !sameValue(task.assignees, previous.assignees)) {
+      return {
+        task,
+        write: {
+          kind: "setAssignees",
+          issue: task.id,
+          assignees: task.assignees ?? [],
+        },
+      };
+    }
+    if (previous?.status && !task.status) {
+      return {
+        task,
+        write: { kind: "issueStatus", issue: task.id, status: "open" },
+      };
+    }
     if (previous && task.title !== previous.title) {
       return {
         task,
@@ -249,9 +266,18 @@ export function nextTaskWrite(
     "dependencyText",
     "start",
     "finish",
+    "deadline",
+    "progress",
+    "actualFinish",
   ] as const;
   const identities = new Map([...original, ...desired]);
-  for (const task of tasks) {
+  const changesIssueStatus = (task: Task) =>
+    task.status !== original.get(task.id)?.status;
+  const ordered = [
+    ...tasks.filter(changesIssueStatus),
+    ...tasks.filter((task) => !changesIssueStatus(task)),
+  ];
+  for (const task of ordered) {
     const previous = original.get(task.id);
     if (!previous) continue;
     const desired = {
@@ -280,15 +306,15 @@ export function nextTaskWrite(
         },
       };
     }
+    if (task.status === "completed" && previous.status !== "completed") {
+      if (!task.actualFinish || !fields.actualFinish)
+        throw new Error("Missing actual finish date");
+      return {
+        task,
+        write: { kind: "issueStatus", issue: task.id, status: "completed" },
+      };
+    }
   }
-}
-
-function constraintsChanged(task: Task, previous: Task) {
-  return (
-    task.startNoEarlierThan !== previous.startNoEarlierThan ||
-    task.fixedStart !== previous.fixedStart ||
-    task.fixedFinish !== previous.fixedFinish
-  );
 }
 
 function projectFieldValue(
@@ -298,9 +324,8 @@ function projectFieldValue(
 ) {
   switch (key) {
     case "duration":
-      return task.duration === undefined
-        ? undefined
-        : { number: task.duration };
+    case "progress":
+      return task[key] === undefined ? undefined : { number: task[key] };
     case "mode": {
       if (!task.mode) return undefined;
       const singleSelectOptionId = options?.[task.mode];
@@ -310,6 +335,8 @@ function projectFieldValue(
     }
     case "start":
     case "finish":
+    case "deadline":
+    case "actualFinish":
       return task[key] ? { date: task[key] } : undefined;
     case "dependencyText":
     case "constraintText":
@@ -335,9 +362,13 @@ export function writtenTasks(
           finish: undefined,
           duration: undefined,
           mode: undefined,
-          startNoEarlierThan: undefined,
-          fixedStart: undefined,
-          fixedFinish: undefined,
+          ...decodeConstraints(),
+          constraintText: undefined,
+          deadline: undefined,
+          progress: undefined,
+          actualFinish: undefined,
+          status: undefined,
+          assignees: undefined,
           itemId: added?.itemId,
           parent: added?.parent,
           title: added?.title ?? task.title,
@@ -365,6 +396,21 @@ export function writtenTasks(
           result.dependencyDetails = task.dependencyDetails;
         return result;
       });
+    case "setAssignees":
+    case "issueStatus":
+      return base.map((entry) =>
+        entry.id === task.id
+          ? {
+              ...entry,
+              ...(write.kind === "setAssignees"
+                ? { assignees: task.assignees }
+                : {
+                    status: task.status,
+                    closedDate: undefined,
+                  }),
+            }
+          : entry,
+      );
     case "rename":
       return base.map((entry) =>
         entry.id === task.id ? { ...entry, title: task.title } : entry,
@@ -419,6 +465,13 @@ export function reconcileWrittenDraft(draft: Draft, remote: Task[]): Draft {
       break;
     case "scheduleField":
       completed = Boolean(task) && task?.[write.key] === step.task[write.key];
+      break;
+    case "setAssignees":
+      completed =
+        Boolean(task) && sameValue(task?.assignees, step.task.assignees);
+      break;
+    case "issueStatus":
+      completed = Boolean(task) && task?.status === step.task.status;
       break;
     case "rename":
       completed = task?.title === write.title;

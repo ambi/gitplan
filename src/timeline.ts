@@ -27,7 +27,7 @@ export function timeline(rows: TaskRow[], today: number) {
   let last = today;
   let firstTask = Infinity;
   rows.forEach(({ task }, row) => {
-    if (!task.start || !task.finish) return;
+    if (task.status === "cancelled" || !task.start || !task.finish) return;
     const start = dayNumber(task.start);
     const finish = dayNumber(task.finish);
     if (!Number.isFinite(start) || !Number.isFinite(finish) || finish < start)

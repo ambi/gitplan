@@ -38,6 +38,7 @@ import {
   scheduleMessages,
   TaskScheduleEditor,
 } from "./schedule-view";
+import { ScheduleIssues, TaskDetails, trackingMessages } from "./tracking-view";
 import { workCalendar } from "./work-calendar";
 import { useWbs } from "./use-wbs";
 import { descendants, editTasks } from "./wbs";
@@ -72,6 +73,7 @@ export function PlanView({
   const text = messages[language];
   const editText = wbsMessages[language];
   const scheduleText = scheduleMessages[language];
+  const tracking = trackingMessages[language];
   const wbs = useWbs(opened, store);
   const plan = wbs.plan;
   const [editing, setEditing] = useState(false);
@@ -84,6 +86,7 @@ export function PlanView({
     { id: string; x: number; kind: "move" | "resize" | "link" } | undefined
   >(undefined);
   const [selected, setSelected] = useState<string>();
+  const [detailId, setDetailId] = useState<string>();
   const [entry, setEntry] = useState<{
     value: string;
     id?: string;
@@ -103,6 +106,7 @@ export function PlanView({
     calendarOpen;
   const activeTask = selected ? plan.tasks.get(selected) : undefined;
   const scheduleEditable = hasScheduleFields(plan.scheduleFields);
+  const detailTask = detailId ? plan.tasks.get(detailId) : undefined;
 
   function closeCalendar() {
     setCalendarOpen(false);
@@ -154,6 +158,11 @@ export function PlanView({
         repository,
         parent,
         blockedBy: [],
+        mode:
+          config?.anchor.direction === "from-finish" &&
+          plan.scheduleFields?.mode?.options?.alap
+            ? ("alap" as const)
+            : undefined,
       };
       wbs.edit({ kind: "add", task, after: entry.after });
       setSelected(task.id);
@@ -219,21 +228,14 @@ export function PlanView({
   const schedule = useMemo(
     () =>
       config
-        ? calculateSchedule(
-            plan.tasks,
-            config.calendar,
-            config.anchor.direction === "from-start"
-              ? config.anchor.date
-              : null,
-          )
+        ? calculateSchedule(plan.tasks, config.calendar, config.anchor)
         : undefined,
     [plan.tasks, config],
   );
   const tasks = useMemo(
     () =>
       orderTasks(plan.tasks).map((row) => {
-        if (!config?.anchor.date || config.anchor.direction !== "from-start")
-          return row;
+        if (!config?.anchor.date || row.task.status === "cancelled") return row;
         const dates = schedule?.dates.get(row.task.id);
         if (!dates && keepsStoredDates(row.task)) return row;
         return {
@@ -371,34 +373,63 @@ export function PlanView({
       header: text.table,
       cell: ({ getValue, row }) => {
         const task = getValue();
+        const fixed =
+          task.fixedStart || task.fixedFinish ? (
+            <span
+              className="schedule-fixed"
+              role="img"
+              aria-label={scheduleText.fixedDate}
+              title={scheduleText.fixedDate}
+            >
+              ◆
+            </span>
+          ) : null;
+        const details = (
+          <button
+            type="button"
+            className="task-details-button"
+            aria-label={`${tracking.details} · ${task.title}`}
+            title={tracking.details}
+            onClick={() => setDetailId(task.id)}
+          >
+            …
+          </button>
+        );
         if (editing && wbs.editable) {
           return (
-            <button
-              className="task-edit"
-              data-wbs-task={task.id}
-              type="button"
-              aria-pressed={selected === task.id}
-              draggable={!disabled}
-              disabled={wbs.applying}
-              style={{
-                paddingInlineStart: Math.min(row.original.depth, 8) * 13,
-              }}
-              onFocus={() => setSelected(task.id)}
-              onClick={() => setSelected(task.id)}
-              onDoubleClick={() => beginName(task)}
-              onKeyDown={(event) => taskShortcut(event, task)}
-              onDragStart={(event) => {
-                dragged.current = task.id;
-                event.dataTransfer.effectAllowed = "move";
-                event.dataTransfer.setData("text/plain", task.id);
-              }}
-              onDragEnd={() => {
-                dragged.current = undefined;
-              }}
-            >
-              <span>{task.title}</span>
-              {!task.number && <small>{editText.draft}</small>}
-            </button>
+            <>
+              {details}
+              {fixed}
+              <button
+                className="task-edit"
+                data-wbs-task={task.id}
+                type="button"
+                aria-pressed={selected === task.id}
+                draggable={!disabled}
+                disabled={wbs.applying}
+                style={{
+                  paddingInlineStart: Math.min(row.original.depth, 8) * 13,
+                }}
+                onFocus={() => setSelected(task.id)}
+                onClick={() => setSelected(task.id)}
+                onDoubleClick={() => beginName(task)}
+                onKeyDown={(event) => taskShortcut(event, task)}
+                onDragStart={(event) => {
+                  dragged.current = task.id;
+                  event.dataTransfer.effectAllowed = "move";
+                  event.dataTransfer.setData("text/plain", task.id);
+                }}
+                onDragEnd={() => {
+                  dragged.current = undefined;
+                }}
+              >
+                <span>{task.title}</span>
+                {!task.number && <small>{editText.draft}</small>}
+                {task.status === "cancelled" && (
+                  <small>{tracking.cancelled}</small>
+                )}
+              </button>
+            </>
           );
         }
         if (!task.number)
@@ -413,19 +444,25 @@ export function PlanView({
           .join("/");
         const label = `${task.repository}#${task.number}`;
         return (
-          <a
-            className="task-link"
-            href={`https://github.com/${repositoryPath}/issues/${task.number}`}
-            target="_blank"
-            rel="noreferrer"
-            title={`${task.title} · ${label}`}
-            style={{
-              paddingInlineStart: Math.min(row.original.depth, 8) * 13,
-            }}
-          >
-            <span>{task.title}</span>
-            <small>{label}</small>
-          </a>
+          <>
+            {details}
+            {fixed}
+            <a
+              className="task-link"
+              href={`https://github.com/${repositoryPath}/issues/${task.number}`}
+              target="_blank"
+              rel="noreferrer"
+              title={`${task.title} · ${label}`}
+              style={{
+                paddingInlineStart: Math.min(row.original.depth, 8) * 13,
+              }}
+            >
+              <span>{task.title}</span>
+              <small>
+                {task.status === "cancelled" ? tracking.cancelled : label}
+              </small>
+            </a>
+          </>
         );
       },
     }),
@@ -434,39 +471,78 @@ export function PlanView({
       header: text.start,
       cell: ({ getValue }) => getValue() ?? "—",
     }),
-    column.accessor((row) => row.task.finish, {
-      id: "finish",
-      header: text.finish,
-      cell: ({ getValue, row }) => {
-        const task = row.original.task;
-        const sources = schedule?.warnings.get(task.id);
-        const warning =
-          sources &&
-          scheduleText.manualConflict(
-            task.title,
-            sources
-              .map((source) => plan.tasks.get(source)?.title ?? source)
-              .join(", "),
+    column.accessor(
+      (row) =>
+        row.task.status === "completed"
+          ? plan.tasks.get(row.task.id)?.finish
+          : row.task.finish,
+      {
+        id: "finish",
+        header: text.finish,
+        cell: ({ getValue, row }) => {
+          const task = row.original.task;
+          const sources = schedule?.warnings.get(task.id);
+          const warning =
+            sources &&
+            scheduleText.manualConflict(
+              task.title,
+              sources
+                .map((source) => plan.tasks.get(source)?.title ?? source)
+                .join(", "),
+            );
+          return (
+            <>
+              {getValue() ?? "—"}
+              {warning && (
+                <span
+                  className="schedule-warning"
+                  role="img"
+                  aria-label={warning}
+                  title={warning}
+                >
+                  ⚠
+                </span>
+              )}
+            </>
           );
-        return (
-          <>
-            {getValue() ?? "—"}
-            {warning && (
-              <span
-                className="schedule-warning"
-                role="img"
-                aria-label={warning}
-                title={warning}
-              >
-                ⚠
-              </span>
-            )}
-          </>
-        );
+        },
       },
-    }),
+    ),
     ...(plan.settings
       ? [
+          column.display({
+            id: "slack",
+            header: tracking.slack,
+            cell: ({ row }) => {
+              const slack = schedule?.slack.get(row.original.task.id);
+              return slack === undefined ? (
+                "—"
+              ) : (
+                <span
+                  className={slack <= 0 ? "critical-slack" : undefined}
+                  title={
+                    slack <= 0
+                      ? `${tracking.critical} · ${tracking.workingDays(slack)}`
+                      : tracking.workingDays(slack)
+                  }
+                >
+                  {slack}
+                </span>
+              );
+            },
+          }),
+          column.display({
+            id: "progress",
+            header: "%",
+            cell: ({ row }) => {
+              const value = schedule?.progress.get(row.original.task.id);
+              return value === undefined ? (
+                "—"
+              ) : (
+                <span title={tracking.progress}>{value}%</span>
+              );
+            },
+          }),
           column.display({
             id: "predecessor",
             header: scheduleText.predecessor,
@@ -793,8 +869,17 @@ export function PlanView({
                   activeTask.duration,
                   activeTask.start,
                   activeTask.finish,
+                  activeTask.deadline,
+                  activeTask.fixedStart,
+                  activeTask.fixedFinish,
+                  activeTask.startNoEarlierThan,
+                  activeTask.startNoLaterThan,
+                  activeTask.finishNoEarlierThan,
+                  activeTask.finishNoLaterThan,
                 ])}
                 task={activeTask}
+                deadlineEditable={Boolean(plan.scheduleFields?.deadline)}
+                alapEditable={Boolean(plan.scheduleFields?.mode?.options?.alap)}
                 start={
                   schedule?.dates.get(activeTask.id)?.start ?? activeTask.start
                 }
@@ -881,11 +966,50 @@ export function PlanView({
           {scheduleText.cycle(cyclePath(wbs.rejectedCycle))}
         </p>
       )}
-      {schedule?.cycles.map((path) => (
-        <p key={JSON.stringify(path)} role="alert" className="notice error">
-          {scheduleText.cycle(cyclePath(path))}
-        </p>
-      ))}
+      {schedule && schedule.problems.length > 0 && (
+        <ScheduleIssues
+          language={language}
+          problems={schedule.problems}
+          tasks={plan.tasks}
+          canConfirm={!disabled && Boolean(plan.scheduleFields?.actualFinish)}
+          onSelect={(id) => {
+            setSelected(id);
+            setDetailId(id);
+            const index = tasks.findIndex(({ task }) => task.id === id);
+            if (index >= 0)
+              virtualizer.scrollToIndex(index, { align: "center" });
+            const bar = geometry.bars.get(id);
+            if (bar && scroll.current)
+              scroll.current.scrollLeft = x(bar.start) - width / 3;
+          }}
+          onConfirm={(dates) => wbs.edit({ kind: "confirmFinishes", dates })}
+        />
+      )}
+      {detailTask && (
+        <TaskDetails
+          key={JSON.stringify([
+            detailTask.id,
+            detailTask.status,
+            detailTask.actualFinish,
+            detailTask.progress,
+            detailTask.assignees,
+          ])}
+          task={detailTask}
+          language={language}
+          store={store}
+          today={isoDate(today) ?? ""}
+          start={schedule?.dates.get(detailTask.id)?.start ?? detailTask.start}
+          progress={schedule?.progress.get(detailTask.id)}
+          summary={parentIds.has(detailTask.id)}
+          editable={!disabled}
+          canTrackProgress={Boolean(plan.scheduleFields?.progress)}
+          canWriteActualFinish={Boolean(plan.scheduleFields?.actualFinish)}
+          onEdit={(patch) =>
+            wbs.edit({ kind: "schedule", id: detailTask.id, patch })
+          }
+          onClose={() => setDetailId(undefined)}
+        />
+      )}
       {plan.hasDrafts && (
         <p className="notice draft-help">
           {text.draftHelp}{" "}
@@ -951,7 +1075,7 @@ export function PlanView({
                   return (
                     <tr
                       aria-rowindex={index + 2}
-                      className="table-row task-row"
+                      className={`table-row task-row${row.original.task.status === "cancelled" ? " cancelled-task" : ""}${detailId === row.original.task.id ? " detailed-task" : ""}`}
                       key={row.original.task.id}
                       style={{ top: index * rowHeight }}
                       onDragOver={
@@ -1147,12 +1271,23 @@ export function PlanView({
                     const start = x(bar.start) - left;
                     const finish = x(bar.finish + 1) - left;
                     const milestone = schedule?.dates.get(task.id)?.milestone;
+                    const laidOut = schedule?.dates.get(task.id);
+                    const barLabel =
+                      task.status === "completed"
+                        ? `${task.title} · ${tracking.actualFinish} ${laidOut?.finish ?? "—"}`
+                        : task.title;
+                    const slack = schedule?.slack.get(task.id);
+                    const barClass = `task-bar${slack !== undefined && slack <= 0 ? " critical-bar" : ""}`;
                     const milestoneX = finish - dayWidth / 2;
                     const draggable = Boolean(
                       editing &&
                         scheduleEditable &&
                         !disabled &&
                         !parentIds.has(task.id) &&
+                        !task.status &&
+                        (task.progress ?? 0) < 1 &&
+                        !task.fixedStart &&
+                        !task.fixedFinish &&
                         (taskMode(task) === "manual" ||
                           !keepsStoredDates(task)),
                     );
@@ -1164,7 +1299,7 @@ export function PlanView({
                       <g key={task.id}>
                         {milestone ? (
                           <rect
-                            className="task-bar milestone"
+                            className={`${barClass} milestone`}
                             data-task={task.id}
                             data-gesture={draggable ? "move" : undefined}
                             x={milestoneX - 6}
@@ -1173,13 +1308,13 @@ export function PlanView({
                             height={12}
                             transform={`rotate(45 ${milestoneX} ${y(index)})`}
                           >
-                            <title>{scheduleText.milestone}</title>
+                            <title>
+                              {barLabel} · {scheduleText.milestone}
+                            </title>
                           </rect>
                         ) : (
                           <rect
-                            className={
-                              depth ? "task-bar child-bar" : "task-bar"
-                            }
+                            className={`${barClass}${depth ? " child-bar" : ""}`}
                             data-task={task.id}
                             data-gesture={draggable ? "move" : undefined}
                             x={start}
@@ -1187,7 +1322,9 @@ export function PlanView({
                             rx={4}
                             width={finish - start}
                             height={16}
-                          />
+                          >
+                            <title>{barLabel}</title>
+                          </rect>
                         )}
                         {draggable && (
                           <rect

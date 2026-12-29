@@ -4,15 +4,32 @@ import { japaneseHolidays, japaneseHolidayYears } from "./japanese-holidays";
 import type { Language } from "./messages";
 import type { Dependency, Plan, PlanSettings, Task } from "./plan";
 import { taskMode } from "./schedule";
-import { dependencyTypes } from "./schedule-fields";
+import { constraintProperties, dependencyTypes } from "./schedule-fields";
 import { workCalendar } from "./work-calendar";
 
 export const scheduleMessages = {
   ja: {
     calendar: "稼働カレンダー",
     anchor: "計画の開始日",
+    finishAnchor: "計画の終了日",
+    direction: "計算の基準",
+    fromStart: "開始日から計算",
+    fromFinish: "終了日から逆算",
+    asap: "できるだけ早く",
+    alap: "できるだけ遅く",
+    fixedDate: "日付の固定",
+    noFixed: "固定しない",
+    fixedStart: "開始日を固定",
+    fixedFinish: "終了日を固定",
+    constraints: {
+      startNoEarlierThan: "開始日の下限",
+      startNoLaterThan: "開始日の上限",
+      finishNoEarlierThan: "終了日の下限",
+      finishNoLaterThan: "終了日の上限",
+    },
+    deadline: "期限",
     anchorRequired:
-      "自動タスクの日程を計算するには、稼働カレンダーで計画の開始日を設定してください。",
+      "自動タスクの日程を計算するには、稼働カレンダーで計画の基準日を設定してください。",
     weekdays: "週の稼働曜日",
     days: ["月", "火", "水", "木", "金", "土", "日"],
     holidays: "祝日",
@@ -58,8 +75,25 @@ export const scheduleMessages = {
   en: {
     calendar: "Work calendar",
     anchor: "Plan start date",
+    finishAnchor: "Plan finish date",
+    direction: "Schedule from",
+    fromStart: "Plan start",
+    fromFinish: "Plan finish",
+    asap: "As early as possible",
+    alap: "As late as possible",
+    fixedDate: "Fixed date",
+    noFixed: "No fixed date",
+    fixedStart: "Fixed start",
+    fixedFinish: "Fixed finish",
+    constraints: {
+      startNoEarlierThan: "Earliest start",
+      startNoLaterThan: "Latest start",
+      finishNoEarlierThan: "Earliest finish",
+      finishNoLaterThan: "Latest finish",
+    },
+    deadline: "Deadline",
     anchorRequired:
-      "Set the plan start date in the work calendar to calculate automatic tasks.",
+      "Set a plan start or finish date in the work calendar to calculate automatic tasks.",
     weekdays: "Working weekdays",
     days: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
     holidays: "Public holidays",
@@ -129,6 +163,9 @@ export function CalendarEditor({
   const labels = scheduleMessages[language];
   const [original] = useState(plan);
   const initial = original.settings?.config;
+  const [direction, setDirection] = useState<Anchor["direction"]>(
+    initial?.anchor.direction ?? "from-start",
+  );
   const [anchor, setAnchor] = useState(initial?.anchor.date ?? "");
   const [weekdays, setWeekdays] = useState(initial?.calendar.weekdays ?? []);
   const [holidays, setHolidays] = useState(
@@ -195,7 +232,7 @@ export function CalendarEditor({
         const value: CalendarPreview = {
           calendar,
           anchor: {
-            direction: initial?.anchor.direction ?? "from-start",
+            direction,
             date: anchor || null,
           },
         };
@@ -205,19 +242,35 @@ export function CalendarEditor({
     >
       <fieldset disabled={disabled}>
         <legend>{labels.calendar}</legend>
-        {initial?.anchor.direction !== "from-finish" && (
-          <label>
-            {labels.anchor}
-            <input
-              type="date"
-              value={anchor}
-              onChange={(event) => {
-                setAnchor(event.currentTarget.value);
-                resetPreview();
-              }}
-            />
-          </label>
-        )}
+        <label>
+          {labels.direction}
+          <select
+            name="scheduleDirection"
+            value={direction}
+            onChange={(event) => {
+              setDirection(
+                event.currentTarget.value === "from-finish"
+                  ? "from-finish"
+                  : "from-start",
+              );
+              resetPreview();
+            }}
+          >
+            <option value="from-start">{labels.fromStart}</option>
+            <option value="from-finish">{labels.fromFinish}</option>
+          </select>
+        </label>
+        <label>
+          {direction === "from-start" ? labels.anchor : labels.finishAnchor}
+          <input
+            type="date"
+            value={anchor}
+            onChange={(event) => {
+              setAnchor(event.currentTarget.value);
+              resetPreview();
+            }}
+          />
+        </label>
         <fieldset className="weekdays">
           <legend>{labels.weekdays}</legend>
           {labels.days.map((day, index) => (
@@ -242,6 +295,7 @@ export function CalendarEditor({
           <label>
             {labels.year}
             <select
+              name="holidayYear"
               value={year}
               onChange={(event) => setYear(Number(event.currentTarget.value))}
             >
@@ -316,6 +370,8 @@ export function TaskScheduleEditor({
   calendar,
   language,
   disabled,
+  deadlineEditable,
+  alapEditable,
   onEdit,
 }: {
   task: Task;
@@ -324,6 +380,8 @@ export function TaskScheduleEditor({
   calendar: Calendar;
   language: Language;
   disabled: boolean;
+  deadlineEditable: boolean;
+  alapEditable: boolean;
   onEdit: (patch: Partial<Task>) => void;
 }) {
   const labels = scheduleMessages[language];
@@ -331,6 +389,19 @@ export function TaskScheduleEditor({
   const [manualStart, setStart] = useState(start ?? "");
   const [manualFinish, setFinish] = useState(finish ?? "");
   const [duration, setDuration] = useState(String(task.duration ?? 1));
+  const [fixed, setFixed] = useState(
+    task.fixedStart ? "fixedStart" : task.fixedFinish ? "fixedFinish" : "",
+  );
+  const [fixedDate, setFixedDate] = useState(
+    task.fixedStart ?? task.fixedFinish ?? "",
+  );
+  const [constraints, setConstraints] = useState(task);
+  const bounds = [
+    constraintProperties["start>="],
+    constraintProperties["start<="],
+    constraintProperties["finish>="],
+    constraintProperties["finish<="],
+  ] as const;
   return (
     <form
       className="wbs-actions task-schedule-editor"
@@ -352,31 +423,42 @@ export function TaskScheduleEditor({
         onEdit({
           mode,
           duration: length,
+          fixedStart:
+            mode !== "manual" && fixed === "fixedStart" ? fixedDate : undefined,
+          fixedFinish:
+            mode !== "manual" && fixed === "fixedFinish"
+              ? fixedDate
+              : undefined,
+          ...Object.fromEntries(
+            bounds.map((key) => [
+              key,
+              mode === "manual" ? undefined : constraints[key],
+            ]),
+          ),
+          ...(deadlineEditable ? { deadline: constraints.deadline } : {}),
           ...(mode === "manual"
             ? {
                 start: milestoneDate || manualStart || undefined,
                 finish: milestoneDate || manualFinish || undefined,
-                fixedStart: undefined,
-                fixedFinish: undefined,
-                startNoEarlierThan: undefined,
               }
-            : taskMode(task) === "manual"
-              ? { fixedStart: undefined, fixedFinish: undefined }
-              : {}),
+            : {}),
         });
       }}
     >
       <label>
         {labels.mode}
         <select
+          name="schedulingMode"
           disabled={disabled}
           value={mode}
           onChange={(event) =>
-            setMode(event.currentTarget.value === "manual" ? "manual" : "asap")
+            setMode(event.currentTarget.value as Task["mode"] & string)
           }
         >
-          <option value="asap">{labels.auto}</option>
-          {mode === "alap" && <option value="alap">{labels.auto}</option>}
+          <option value="asap">{labels.asap}</option>
+          {(alapEditable || mode === "alap") && (
+            <option value="alap">{labels.alap}</option>
+          )}
           <option value="manual">{labels.manual}</option>
         </select>
       </label>
@@ -417,18 +499,70 @@ export function TaskScheduleEditor({
           </label>
         </>
       )}
+      {mode !== "manual" && (
+        <>
+          <label>
+            {labels.fixedDate}
+            <select
+              name="fixedDate"
+              value={fixed}
+              disabled={disabled}
+              onChange={(event) => setFixed(event.currentTarget.value)}
+            >
+              <option value="">{labels.noFixed}</option>
+              <option value="fixedStart">{labels.fixedStart}</option>
+              <option value="fixedFinish">{labels.fixedFinish}</option>
+            </select>
+          </label>
+          {fixed && (
+            <label>
+              {fixed === "fixedStart" ? labels.fixedStart : labels.fixedFinish}
+              <input
+                type="date"
+                value={fixedDate}
+                required
+                disabled={disabled}
+                onChange={(event) => setFixedDate(event.currentTarget.value)}
+              />
+            </label>
+          )}
+          {bounds.map((key) => (
+            <label key={key}>
+              {labels.constraints[key]}
+              <input
+                type="date"
+                disabled={disabled}
+                value={constraints[key] ?? ""}
+                onChange={(event) =>
+                  setConstraints({
+                    ...constraints,
+                    [key]: event.currentTarget.value || undefined,
+                  })
+                }
+              />
+            </label>
+          ))}
+        </>
+      )}
+      {deadlineEditable && (
+        <label>
+          {labels.deadline}
+          <input
+            type="date"
+            disabled={disabled}
+            value={constraints.deadline ?? ""}
+            onChange={(event) =>
+              setConstraints({
+                ...constraints,
+                deadline: event.currentTarget.value || undefined,
+              })
+            }
+          />
+        </label>
+      )}
       <button type="submit" disabled={disabled}>
         {labels.save}
       </button>
-      {task.startNoEarlierThan && (
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => onEdit({ startNoEarlierThan: undefined })}
-        >
-          {labels.removeBound}
-        </button>
-      )}
     </form>
   );
 }
