@@ -1,8 +1,25 @@
-import type { IssueIdentity, Task, TaskWrite } from "./plan";
+import type {
+  IssueIdentity,
+  Plan,
+  ScheduleField,
+  Task,
+  TaskWrite,
+} from "./plan";
+import {
+  decodeConstraints,
+  encodeConstraints,
+  encodeDependencies,
+  sameValue,
+  scheduleValues,
+} from "./schedule-fields";
 import { descendants, type Draft, siblings } from "./wbs";
 
 type Change =
-  | { kind: "add" | "remove" | "title" | "parent"; task: Task; previous?: Task }
+  | {
+      kind: "add" | "remove" | "title" | "parent" | "schedule";
+      task: Task;
+      previous?: Task;
+    }
   | { kind: "order"; tasks: Task[]; parent?: Task };
 
 export function changesBetween(base: Task[], tasks: Task[]): Change[] {
@@ -17,6 +34,8 @@ export function changesBetween(base: Task[], tasks: Task[]): Change[] {
         changes.push({ kind: "title", task, previous });
       if (previous.parent !== task.parent)
         changes.push({ kind: "parent", task, previous });
+      if (!sameValue(scheduleValues(previous), scheduleValues(task)))
+        changes.push({ kind: "schedule", task, previous });
     }
   }
   for (const task of base)
@@ -71,7 +90,18 @@ export function identifyTask(
   const identify = (tasks: Task[]) =>
     tasks.map((task) => {
       if (task.id === previous) return { ...task, ...issue };
-      return task.parent === previous ? { ...task, parent: issue.id } : task;
+      return {
+        ...task,
+        parent: task.parent === previous ? issue.id : task.parent,
+        blockedBy: task.blockedBy.map((id) =>
+          id === previous ? issue.id : id,
+        ),
+        dependencyDetails: task.dependencyDetails?.map((dependency) =>
+          dependency.from === previous
+            ? { ...dependency, from: issue.id }
+            : dependency,
+        ),
+      };
     });
   const creations = { ...draft.creations };
   delete creations[previous];
@@ -100,6 +130,7 @@ export function nextTaskWrite(
   project: string,
   base: Task[],
   tasks: Task[],
+  fields?: Plan["scheduleFields"],
 ): Step | undefined {
   const original = new Map(base.map((task) => [task.id, task]));
   const desired = new Map(tasks.map((task) => [task.id, task]));
@@ -186,6 +217,104 @@ export function nextTaskWrite(
       },
     };
   }
+  if (!fields) return undefined;
+
+  // Remove old edges first so replacing dependencies cannot briefly produce a cycle.
+  for (const task of tasks) {
+    const previous = original.get(task.id);
+    const predecessor = previous?.blockedBy.find(
+      (id) => !task.blockedBy.includes(id),
+    );
+    if (predecessor)
+      return {
+        task,
+        write: { kind: "removeDependency", issue: task.id, predecessor },
+      };
+  }
+  for (const task of tasks) {
+    const previous = original.get(task.id);
+    const predecessor = task.blockedBy.find(
+      (id) => !previous?.blockedBy.includes(id),
+    );
+    if (predecessor)
+      return {
+        task,
+        write: { kind: "addDependency", issue: task.id, predecessor },
+      };
+  }
+  const keys = [
+    "mode",
+    "duration",
+    "constraintText",
+    "dependencyText",
+    "start",
+    "finish",
+  ] as const;
+  const identities = new Map([...original, ...desired]);
+  for (const task of tasks) {
+    const previous = original.get(task.id);
+    if (!previous) continue;
+    const desired = {
+      ...task,
+      dependencyText:
+        task.dependencyDetails === undefined
+          ? task.dependencyText
+          : encodeDependencies(task, identities),
+      constraintText: constraintsChanged(task, previous)
+        ? encodeConstraints(task)
+        : task.constraintText,
+    };
+    for (const key of keys) {
+      if (previous[key] === desired[key]) continue;
+      const field = fields[key];
+      if (!field) throw new Error("Missing Project schedule field");
+      return {
+        task: desired,
+        write: {
+          kind: "scheduleField",
+          project,
+          item: requireItem(previous),
+          field: field.id,
+          key,
+          value: projectFieldValue(key, desired, field.options),
+        },
+      };
+    }
+  }
+}
+
+function constraintsChanged(task: Task, previous: Task) {
+  return (
+    task.startNoEarlierThan !== previous.startNoEarlierThan ||
+    task.fixedStart !== previous.fixedStart ||
+    task.fixedFinish !== previous.fixedFinish
+  );
+}
+
+function projectFieldValue(
+  key: ScheduleField,
+  task: Task,
+  options?: Record<string, string>,
+) {
+  switch (key) {
+    case "duration":
+      return task.duration === undefined
+        ? undefined
+        : { number: task.duration };
+    case "mode": {
+      if (!task.mode) return undefined;
+      const singleSelectOptionId = options?.[task.mode];
+      if (!singleSelectOptionId)
+        throw new Error("Missing Project scheduling mode");
+      return { singleSelectOptionId };
+    }
+    case "start":
+    case "finish":
+      return task[key] ? { date: task[key] } : undefined;
+    case "dependencyText":
+    case "constraintText":
+      return task[key] ? { text: task[key] } : undefined;
+  }
 }
 
 export function writtenTasks(
@@ -200,6 +329,15 @@ export function writtenTasks(
         ...base,
         {
           ...task,
+          blockedBy: [],
+          dependencyDetails: undefined,
+          start: undefined,
+          finish: undefined,
+          duration: undefined,
+          mode: undefined,
+          startNoEarlierThan: undefined,
+          fixedStart: undefined,
+          fixedFinish: undefined,
           itemId: added?.itemId,
           parent: added?.parent,
           title: added?.title ?? task.title,
@@ -207,6 +345,26 @@ export function writtenTasks(
       ];
     case "remove":
       return base.filter(({ id }) => id !== task.id);
+    case "addDependency":
+    case "removeDependency":
+      return base.map((entry) => {
+        if (entry.id !== task.id) return entry;
+        const blockedBy = entry.blockedBy.filter(
+          (id) => id !== write.predecessor,
+        );
+        if (write.kind === "addDependency") blockedBy.push(write.predecessor);
+        return { ...entry, blockedBy };
+      });
+    case "scheduleField":
+      return base.map((entry) => {
+        if (entry.id !== task.id) return entry;
+        const result = { ...entry, [write.key]: task[write.key] };
+        if (write.key === "constraintText")
+          Object.assign(result, decodeConstraints(task.constraintText));
+        if (write.key === "dependencyText")
+          result.dependencyDetails = task.dependencyDetails;
+        return result;
+      });
     case "rename":
       return base.map((entry) =>
         entry.id === task.id ? { ...entry, title: task.title } : entry,
@@ -251,6 +409,16 @@ export function reconcileWrittenDraft(draft: Draft, remote: Task[]): Draft {
       break;
     case "remove":
       completed = !task;
+      break;
+    case "addDependency":
+    case "removeDependency":
+      completed =
+        Boolean(task) &&
+        Boolean(task?.blockedBy.includes(write.predecessor)) ===
+          (write.kind === "addDependency");
+      break;
+    case "scheduleField":
+      completed = Boolean(task) && task?.[write.key] === step.task[write.key];
       break;
     case "rename":
       completed = task?.title === write.title;

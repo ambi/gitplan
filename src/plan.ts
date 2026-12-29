@@ -1,5 +1,11 @@
 export type Project = { id: string; title: string; number: number };
 
+export type Dependency = {
+  from: string;
+  type: "FS" | "SS" | "FF" | "SF";
+  lag: number;
+};
+
 export type Task = {
   id: string;
   title: string;
@@ -10,6 +16,15 @@ export type Task = {
   blockedBy: string[];
   start?: string;
   finish?: string;
+  duration?: number;
+  mode?: "asap" | "alap" | "manual";
+  dependencyDetails?: Dependency[];
+  startNoEarlierThan?: string;
+  fixedStart?: string;
+  fixedFinish?: string;
+  dependencyText?: string;
+  predecessorRefs?: IssueIdentity[];
+  constraintText?: string;
 };
 
 export type PlanDates = { start: string; finish: string };
@@ -27,7 +42,12 @@ export const legacyDateNames: PlanDates = {
 export type PlanSettings = {
   version: 1;
   projectId: string;
-  calendar: { weekdays: number[]; holidays: string[]; workingDays: string[] };
+  calendar: {
+    weekdays: number[];
+    holidays: string[];
+    companyHolidays?: string[];
+    workingDays: string[];
+  };
   anchor: { direction: "from-start" | "from-finish"; date: string | null };
   defaultRepository: string;
   dateFields?: PlanDates;
@@ -60,11 +80,49 @@ export type Plan = {
   hasDrafts: boolean;
   availableDateFields: string[];
   settings?: { repository: string; config: PlanSettings };
+  scheduleFields?: Partial<
+    Record<ScheduleField, { id: string; options?: Record<string, string> }>
+  >;
 };
 
 export type IssueIdentity = Pick<Task, "id" | "number" | "repository">;
+export type ScheduleField =
+  | "start"
+  | "finish"
+  | "duration"
+  | "mode"
+  | "dependencyText"
+  | "constraintText";
+
+export function hasScheduleFields(fields: Plan["scheduleFields"]) {
+  return Boolean(
+    fields?.start &&
+      fields.finish &&
+      fields.duration &&
+      fields.constraintText &&
+      fields.mode?.options?.asap &&
+      fields.mode.options.manual,
+  );
+}
 
 export type TaskWrite =
+  | {
+      kind: "addDependency" | "removeDependency";
+      issue: string;
+      predecessor: string;
+    }
+  | {
+      kind: "scheduleField";
+      project: string;
+      item: string;
+      field: string;
+      value?:
+        | { date: string }
+        | { number: number }
+        | { text: string }
+        | { singleSelectOptionId: string };
+      key: ScheduleField;
+    }
   | { kind: "add"; project: string; issue: string }
   | { kind: "remove"; project: string; item: string }
   | { kind: "rename"; issue: string; title: string }
@@ -99,6 +157,12 @@ export interface PlanStore {
   ): Promise<SetupPreview>;
   initializePlan(
     preview: SetupPreview,
+    signal?: AbortSignal,
+  ): Promise<NonNullable<Plan["settings"]>>;
+  writeCalendar(
+    plan: Plan,
+    calendar: PlanSettings["calendar"],
+    anchor: PlanSettings["anchor"],
     signal?: AbortSignal,
   ): Promise<NonNullable<Plan["settings"]>>;
 }

@@ -1,16 +1,20 @@
+import { isDate } from "./dates";
 import {
   type IssueIdentity,
   legacyDateNames,
+  type Plan,
   type PlanDates,
   type PlanSettings,
   type PlanStore,
   plannedDateNames,
   type Project,
+  type ScheduleField,
   type SetupField,
   type SetupPreview,
   type Task,
   type TaskWrite,
 } from "./plan";
+import { decodeConstraints, decodeDependencies } from "./schedule-fields";
 
 type Failure =
   | "token"
@@ -52,6 +56,10 @@ type IssueItem = {
   type: string;
   start?: { date?: string } | null;
   finish?: { date?: string } | null;
+  duration?: { number?: number } | null;
+  mode?: { name?: string } | null;
+  dependencyText?: { text?: string } | null;
+  constraintText?: { text?: string } | null;
   content?: {
     __typename: string;
     id: string;
@@ -59,7 +67,13 @@ type IssueItem = {
     number: number;
     repository: { nameWithOwner: string };
     parent: { id: string } | null;
-    blockedBy: { nodes: ({ id: string } | null)[] };
+    blockedBy: {
+      nodes: ({
+        id: string;
+        number?: number;
+        repository?: { nameWithOwner: string };
+      } | null)[];
+    };
   } | null;
 };
 
@@ -86,7 +100,10 @@ const organizationProjects = `
 `;
 
 const projectItems = `
-  query ProjectItems($id: ID!, $after: String, $start: String!, $finish: String!) {
+  query ProjectItems(
+    $id: ID!, $after: String, $start: String!, $finish: String!, $duration: String!,
+    $mode: String!, $dependencyText: String!, $constraintText: String!
+  ) {
     node(id: $id) {
       ... on ProjectV2 {
         items(first: 100, after: $after, orderBy: {field: POSITION, direction: ASC}) {
@@ -100,6 +117,10 @@ const projectItems = `
             finish: fieldValueByName(name: $finish) {
               ... on ProjectV2ItemFieldDateValue { date }
             }
+            duration: fieldValueByName(name: $duration) { ... on ProjectV2ItemFieldNumberValue { number } }
+            mode: fieldValueByName(name: $mode) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+            dependencyText: fieldValueByName(name: $dependencyText) { ... on ProjectV2ItemFieldTextValue { text } }
+            constraintText: fieldValueByName(name: $constraintText) { ... on ProjectV2ItemFieldTextValue { text } }
             content {
               __typename
               ... on Issue {
@@ -108,7 +129,7 @@ const projectItems = `
                 title
                 repository { nameWithOwner }
                 parent { id }
-                blockedBy(first: 50) { nodes { id } }
+                blockedBy(first: 50) { nodes { id number repository { nameWithOwner } } }
               }
             }
           }
@@ -158,8 +179,8 @@ const projectSetup = `
         fields(first: 100, after: $after) {
           pageInfo { hasNextPage endCursor }
           nodes {
-            ... on ProjectV2FieldCommon { name dataType }
-            ... on ProjectV2SingleSelectField { options { name } }
+            ... on ProjectV2FieldCommon { id name dataType }
+            ... on ProjectV2SingleSelectField { options { id name } }
           }
         }
       }
@@ -189,9 +210,10 @@ const settingsFile = `
 `;
 
 type ProjectField = {
+  id?: string;
   name: string;
   dataType: string;
-  options?: { name: string }[];
+  options?: { id?: string; name: string }[];
 };
 type ProjectSetup = {
   readme: string | null;
@@ -249,6 +271,9 @@ function parseSettings(contents: string, projectId: string): PlanSettings {
       (day) => Number.isInteger(day) && day >= 1 && day <= 7,
     ) ||
     !Array.isArray(calendar.holidays) ||
+    (calendar.companyHolidays !== undefined &&
+      (!Array.isArray(calendar.companyHolidays) ||
+        !calendar.companyHolidays.every(isDate))) ||
     !Array.isArray(calendar.workingDays) ||
     ![...calendar.holidays, ...calendar.workingDays].every(isDate) ||
     (anchor?.direction !== "from-start" &&
@@ -272,10 +297,6 @@ function parseSettings(contents: string, projectId: string): PlanSettings {
     defaultRepository,
     dateFields,
   };
-}
-
-function isDate(value: unknown): value is string {
-  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
 }
 
 function initialSettings(projectId: string, repository: string): PlanSettings {
@@ -420,6 +441,32 @@ function writtenIssue(issue: WrittenIssue): IssueIdentity {
 
 function taskMutation(change: TaskWrite) {
   switch (change.kind) {
+    case "addDependency":
+    case "removeDependency": {
+      const add = change.kind === "addDependency";
+      return {
+        field: add ? "addBlockedBy" : "removeBlockedBy",
+        inputType: add ? "AddBlockedByInput" : "RemoveBlockedByInput",
+        input: { issueId: change.issue, blockingIssueId: change.predecessor },
+        selection: "issue { id }",
+      };
+    }
+    case "scheduleField":
+      return {
+        field: change.value
+          ? "updateProjectV2ItemFieldValue"
+          : "clearProjectV2ItemFieldValue",
+        inputType: change.value
+          ? "UpdateProjectV2ItemFieldValueInput"
+          : "ClearProjectV2ItemFieldValueInput",
+        input: {
+          projectId: change.project,
+          itemId: change.item,
+          fieldId: change.field,
+          value: change.value,
+        },
+        selection: "projectV2Item { id }",
+      };
     case "add":
       return {
         field: "addProjectV2ItemById",
@@ -677,6 +724,44 @@ export function createGitHubStore(
     return { preview, storage, config };
   }
 
+  async function saveSettings(
+    storage: Awaited<ReturnType<typeof readSettingsRepository>>,
+    path: string,
+    contents: string,
+    headline: string,
+    signal?: AbortSignal,
+  ) {
+    await request(
+      `mutation SavePlanSettings($input: CreateCommitOnBranchInput!) {
+        createCommitOnBranch(input: $input) { commit { oid } }
+      }`,
+      {
+        input: {
+          branch: {
+            repositoryNameWithOwner: storage.repository,
+            refName: `refs/heads/${storage.branch}`,
+          },
+          expectedHeadOid: storage.head,
+          message: { headline },
+          fileChanges: {
+            additions: [
+              {
+                path,
+                contents: btoa(
+                  Array.from(new TextEncoder().encode(contents), (byte) =>
+                    String.fromCharCode(byte),
+                  ).join(""),
+                ),
+              },
+            ],
+          },
+        },
+      },
+      signal,
+      "file",
+    );
+  }
+
   return {
     listProjects(organization, signal) {
       return collectPages(async (after) => {
@@ -723,10 +808,48 @@ export function createGitHubStore(
               ? plannedDateNames.finish
               : legacyDateNames.finish,
           };
+      const schedulingNames = {
+        ...dates,
+        duration: "",
+        mode: "",
+        dependencyText: "",
+        constraintText: "",
+      };
+      const scheduleFields: NonNullable<Plan["scheduleFields"]> = {};
+      if (settings) {
+        const fields = [
+          ["start", dates.start, dates.start, "DATE"],
+          ["finish", dates.finish, dates.finish, "DATE"],
+          ...(
+            ["dependencyText", "duration", "mode", "constraintText"] as const
+          ).map((key, index) => {
+            const field = taskFields[[0, 1, 3, 4][index]];
+            return [key, field.name, field.legacy, field.dataType] as const;
+          }),
+        ] as const;
+        for (const [key, name, legacy, type] of fields) {
+          const field = [name, legacy].flatMap((name) =>
+            snapshot.fields.filter(
+              (field) => field.name === name && field.dataType === type,
+            ),
+          )[0];
+          if (!field) continue;
+          schedulingNames[key] = field.name;
+          if (field.id)
+            scheduleFields[key as ScheduleField] = {
+              id: field.id,
+              options: Object.fromEntries(
+                field.options?.flatMap(({ id, name }) =>
+                  id ? [[name, id]] : [],
+                ) ?? [],
+              ),
+            };
+        }
+      }
       const items = await collectPages(async (after) => {
         const data = await request<{
           node?: { items: Page<IssueItem> } | null;
-        }>(projectItems, { id: project.id, after, ...dates }, signal);
+        }>(projectItems, { id: project.id, after, ...schedulingNames }, signal);
         if (!data.node?.items) throw new GitHubError("permissions");
         return data.node.items;
       });
@@ -737,19 +860,52 @@ export function createGitHubStore(
         if (item.type !== "ISSUE") continue;
         const issue = item.content;
         if (issue?.__typename !== "Issue") throw new GitHubError("permissions");
-        tasks.set(issue.id, {
+        const mode = item.mode?.name;
+        const duration = item.duration?.number;
+        const task: Task = {
           id: issue.id,
           itemId: item.id,
           title: issue.title,
           number: issue.number,
           repository: issue.repository.nameWithOwner,
           parent: issue.parent?.id,
-          blockedBy: issue.blockedBy.nodes.flatMap((node) =>
-            node ? [node.id] : [],
-          ),
+          blockedBy: issue.blockedBy.nodes
+            .flatMap((node) => (node ? [node.id] : []))
+            .sort(),
           start: item.start?.date,
           finish: item.finish?.date,
-        });
+        };
+        if (settings) {
+          task.mode =
+            mode === "asap" || mode === "alap" || mode === "manual"
+              ? mode
+              : undefined;
+          task.duration =
+            typeof duration === "number" &&
+            Number.isSafeInteger(duration) &&
+            duration >= 0
+              ? duration
+              : undefined;
+          task.predecessorRefs = issue.blockedBy.nodes.flatMap((node) =>
+            node?.repository && node.number
+              ? [
+                  {
+                    id: node.id,
+                    repository: node.repository.nameWithOwner,
+                    number: node.number,
+                  },
+                ]
+              : [],
+          );
+          task.dependencyText = item.dependencyText?.text || undefined;
+          task.constraintText = item.constraintText?.text || undefined;
+          task.dependencyDetails = decodeDependencies(
+            task,
+            task.predecessorRefs,
+          );
+          Object.assign(task, decodeConstraints(task.constraintText));
+        }
+        tasks.set(issue.id, task);
       }
       const parents = new Set<string>();
       for (const task of tasks.values()) {
@@ -791,6 +947,7 @@ export function createGitHubStore(
         availableDateFields,
         hasDrafts: items.some((item) => item.type === "DRAFT_ISSUE"),
         settings,
+        scheduleFields,
       };
     },
 
@@ -901,6 +1058,46 @@ export function createGitHubStore(
         .preview;
     },
 
+    async writeCalendar(plan, calendar, anchor, signal) {
+      if (!plan.settings) throw new GitHubError("config");
+      const path = settingsPath(plan.project);
+      const snapshot = await readProjectSetup(plan.project, signal);
+      if (
+        !snapshot.viewerCanUpdate ||
+        snapshot.viewerId !== plan.viewerId ||
+        linkedRepository(snapshot.readme, path)?.toLowerCase() !==
+          plan.settings.repository.toLowerCase()
+      )
+        throw new GitHubError("setupChanged");
+      const storage = await readSettingsRepository(
+        plan.settings.repository,
+        path,
+        signal,
+      );
+      if (storage.contents === null) throw new GitHubError("config");
+      if (!["ADMIN", "MAINTAIN", "WRITE"].includes(storage.permission ?? ""))
+        throw new GitHubError("repositoryWrite");
+      const current = parseSettings(storage.contents, plan.project.id);
+      const next = parseSettings(
+        JSON.stringify({ ...current, calendar, anchor }),
+        plan.project.id,
+      );
+      const fields = (settings: PlanSettings) =>
+        JSON.stringify([settings.calendar, settings.anchor]);
+      if (fields(current) !== fields(next)) {
+        if (fields(current) !== fields(plan.settings.config))
+          throw new GitHubError("setupChanged");
+        await saveSettings(
+          storage,
+          path,
+          `${JSON.stringify(next, null, 2)}\n`,
+          "Update GitPlan work calendar",
+          signal,
+        );
+      }
+      return { repository: storage.repository, config: next };
+    },
+
     async initializePlan(approved, signal) {
       const { project, repository } = approved;
       const { preview, storage, config } = await inspectSetup(
@@ -924,35 +1121,12 @@ export function createGitHubStore(
       }
 
       if (preview.file.previous !== preview.file.contents) {
-        await request(
-          `mutation SavePlanSettings($input: CreateCommitOnBranchInput!) {
-            createCommitOnBranch(input: $input) { commit { oid } }
-          }`,
-          {
-            input: {
-              branch: {
-                repositoryNameWithOwner: repository,
-                refName: `refs/heads/${preview.branch}`,
-              },
-              expectedHeadOid: storage.head,
-              message: { headline: "Initialize GitPlan settings" },
-              fileChanges: {
-                additions: [
-                  {
-                    path: preview.path,
-                    contents: btoa(
-                      Array.from(
-                        new TextEncoder().encode(preview.file.contents),
-                        (byte) => String.fromCharCode(byte),
-                      ).join(""),
-                    ),
-                  },
-                ],
-              },
-            },
-          },
+        await saveSettings(
+          storage,
+          preview.path,
+          preview.file.contents,
+          "Initialize GitPlan settings",
           signal,
-          "file",
         );
       }
       for (const field of preview.fields) {

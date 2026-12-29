@@ -5,10 +5,16 @@ import {
   editTasks,
   newDraft,
   refreshDraft,
+  resolveAutomaticDates,
   resolveConflict,
   undoDraft,
 } from "./wbs";
-import { changesBetween, nextTaskWrite, writtenTasks } from "./wbs-apply";
+import {
+  changesBetween,
+  nextTaskWrite,
+  reconcileWrittenDraft,
+  writtenTasks,
+} from "./wbs-apply";
 
 function task(id: string, parent?: string): Task {
   return {
@@ -140,4 +146,61 @@ test("SYN-1: 選択前に GitHub が同じ名前へ変わると競合を解消�
   const converged = refreshDraft(conflict, [{ ...task("a"), title: "Local" }]);
   expect(converged.conflicts).toEqual([]);
   expect(changesBetween(converged.base, converged.tasks)).toEqual([]);
+});
+
+test("SYN-1: GitHub で変更された自動タスクの日付を固定・手動・再計算から選べる", () => {
+  const original = {
+    ...task("a"),
+    mode: "asap" as const,
+    start: "2027-01-06",
+    finish: "2027-01-07",
+  };
+  const external = { ...original, start: "2027-01-08", finish: "2027-01-12" };
+  const draft = refreshDraft(newDraft([original]), [external]);
+  expect(draft.conflicts).toMatchObject([{ kind: "automaticDates", id: "a" }]);
+  const [conflict] = draft.conflicts;
+  expect(
+    resolveAutomaticDates(draft, conflict, "fixed").tasks[0],
+  ).toMatchObject({
+    mode: "asap",
+    fixedStart: external.start,
+    fixedFinish: external.finish,
+  });
+  expect(
+    resolveAutomaticDates(draft, conflict, "manual").tasks[0],
+  ).toMatchObject({
+    mode: "manual",
+    start: external.start,
+    finish: external.finish,
+  });
+  const recalculated = resolveAutomaticDates(draft, conflict, "recalculate");
+  expect(recalculated.conflicts).toEqual([]);
+  expect(recalculated.tasks).toEqual([external]);
+});
+
+test("SYN-3: 応答が途切れても保存済みの日付を外部変更とみなさない", () => {
+  const original = { ...task("a"), mode: "asap" as const };
+  const remote = { ...original, start: "2027-01-06" };
+  const desired = { ...remote, finish: "2027-01-07" };
+  const fields = {
+    start: { id: "start-field" },
+    finish: { id: "finish-field" },
+  };
+  const pendingWrite = nextTaskWrite("project", [original], [desired], fields);
+  expect(pendingWrite?.write).toMatchObject({
+    kind: "scheduleField",
+    key: "start",
+  });
+  const draft = { ...newDraft([original]), tasks: [desired], pendingWrite };
+  const refreshed = refreshDraft(reconcileWrittenDraft(draft, [remote]), [
+    remote,
+  ]);
+  expect(refreshed.conflicts).toEqual([]);
+  expect(
+    nextTaskWrite("project", refreshed.base, refreshed.tasks, fields)?.write,
+  ).toMatchObject({
+    kind: "scheduleField",
+    key: "finish",
+    value: { date: desired.finish },
+  });
 });

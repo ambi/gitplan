@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { loadDraft, saveDraft } from "./draft-storage";
 import { GitHubError } from "./github";
-import type { Plan, PlanStore } from "./plan";
+import {
+  hasScheduleFields,
+  type Plan,
+  type PlanSettings,
+  type PlanStore,
+} from "./plan";
+import { calculateSchedule, keepsStoredDates, taskMode } from "./schedule";
+import { scheduleValues } from "./schedule-fields";
 import {
   changeDraft,
   type Conflict,
@@ -10,6 +17,7 @@ import {
   editTasks,
   newDraft,
   refreshDraft,
+  resolveAutomaticDates,
   resolveConflict,
   undoDraft,
 } from "./wbs";
@@ -36,11 +44,45 @@ const mergeRemoteDraft = (draft: Draft, tasks: ReturnType<typeof snapshot>) =>
   refreshDraft(reconcileWrittenDraft(draft, tasks), tasks);
 const makeKey = (plan: Plan) =>
   plan.viewerId ? JSON.stringify([plan.viewerId, plan.project.id]) : undefined;
-const desiredChanges = (draft: Draft) =>
-  changesBetween(draft.base, draft.tasks);
-const approvalKey = (draft: Draft) =>
+function taskMap(tasks: Draft["tasks"]) {
+  return new Map(tasks.map((task) => [task.id, task]));
+}
+
+function plannedTasks(draft: Draft, plan: Plan) {
+  const config = plan.settings?.config;
+  const fields = plan.scheduleFields;
+  if (
+    !config?.anchor.date ||
+    config.anchor.direction !== "from-start" ||
+    !hasScheduleFields(fields)
+  )
+    return draft.tasks;
+  const result = calculateSchedule(
+    taskMap(draft.tasks),
+    config.calendar,
+    config.anchor.date,
+  );
+  const parents = new Set(draft.tasks.map(({ parent }) => parent));
+  return draft.tasks.map((task) => {
+    const dates = result.dates.get(task.id);
+    if (!dates || (keepsStoredDates(task) && !parents.has(task.id)))
+      return task;
+    const mode = taskMode(task);
+    return {
+      ...task,
+      mode,
+      start: dates.start,
+      finish: dates.finish,
+      duration: parents.has(task.id) ? task.duration : (task.duration ?? 1),
+    };
+  });
+}
+
+const desiredChanges = (draft: Draft, plan: Plan) =>
+  changesBetween(draft.base, plannedTasks(draft, plan));
+const approvalKey = (draft: Draft, plan: Plan) =>
   JSON.stringify(
-    desiredChanges(draft).map((change) =>
+    desiredChanges(draft, plan).map((change) =>
       change.kind === "order"
         ? [change.kind, change.parent?.id, change.tasks.map(({ id }) => id)]
         : [
@@ -50,6 +92,9 @@ const approvalKey = (draft: Draft) =>
             change.task.parent,
             change.previous?.title,
             change.previous?.parent,
+            change.kind === "schedule" || change.kind === "add"
+              ? scheduleValues(change.task)
+              : undefined,
           ],
     ),
   );
@@ -103,6 +148,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
   const [syncProblem, setSyncProblem] = useState<Problem>();
   const [review, setReview] = useState<string>();
   const [applying, setApplying] = useState(false);
+  const [rejectedCycle, setRejectedCycle] = useState<string[]>();
   const [rateUntil, setRateUntil] = useState(0);
   const [clock, setClock] = useState(Date.now);
   const latest = useRef(draft);
@@ -248,15 +294,41 @@ export function useWbs(opened: Plan, store: PlanStore) {
   });
 
   const editable = ready && plan.canInitialize;
-  const changes = useMemo(() => desiredChanges(draft), [draft]);
+  const changes = useMemo(() => desiredChanges(draft, plan), [draft, plan]);
 
   function edit(action: Edit) {
-    if (!editable || writing.current || latest.current.conflicts.length) return;
+    if (!editable || writing.current || latest.current.conflicts.length)
+      return false;
     const current = latest.current;
-    const next = changeDraft(current, editTasks(current.tasks, action));
-    if (next === current) return;
+    const tasks = editTasks(current.tasks, action);
+    const config = plan.settings?.config;
+    if (config && tasks !== current.tasks) {
+      const previous = calculateSchedule(
+        taskMap(current.tasks),
+        config.calendar,
+      ).cycles;
+      const cycle = calculateSchedule(
+        taskMap(tasks),
+        config.calendar,
+      ).cycles.find(
+        (path) =>
+          !previous.some(
+            (known) =>
+              known.length === path.length &&
+              known.every((id) => path.includes(id)),
+          ),
+      );
+      if (cycle) {
+        setRejectedCycle(cycle);
+        return false;
+      }
+    }
+    setRejectedCycle(undefined);
+    const next = changeDraft(current, tasks);
+    if (next === current) return true;
     setReview(undefined);
     void commit(next);
+    return true;
   }
 
   function undo(redo: boolean) {
@@ -269,6 +341,52 @@ export function useWbs(opened: Plan, store: PlanStore) {
     if (!editable || writing.current) return;
     setReview(undefined);
     void commit(resolveConflict(latest.current, conflict, keepLocal));
+  }
+
+  function chooseAutomaticDates(
+    conflict: Conflict,
+    choice: "fixed" | "manual" | "recalculate",
+  ) {
+    if (!editable || writing.current) return;
+    setReview(undefined);
+    void commit(resolveAutomaticDates(latest.current, conflict, choice));
+  }
+
+  async function saveCalendar(
+    calendar: PlanSettings["calendar"],
+    anchor: PlanSettings["anchor"],
+    reviewed: Plan,
+  ) {
+    const signal = lifetime.current?.signal;
+    const account = opened.viewerId;
+    if (!signal || !account || signal.aborted || !editable || writing.current)
+      return false;
+    writing.current = true;
+    setApplying(true);
+    setProblem(undefined);
+    try {
+      await refresh.current;
+      await waitForWrite(account, signal);
+      const settings = await store.writeCalendar(
+        reviewed,
+        calendar,
+        anchor,
+        signal,
+      );
+      signal.throwIfAborted();
+      setPlan((current) => ({ ...current, settings }));
+      setReview(undefined);
+      return true;
+    } catch (error) {
+      if (!signal.aborted) {
+        recordRate(error);
+        setProblem(failure(error));
+      }
+      return false;
+    } finally {
+      writing.current = false;
+      if (!signal.aborted) setApplying(false);
+    }
   }
 
   async function apply() {
@@ -300,10 +418,12 @@ export function useWbs(opened: Plan, store: PlanStore) {
         setReview(undefined);
         return;
       }
-      const refreshedApproval = approvalKey(latest.current);
+      const refreshedApproval = approvalKey(latest.current, remote);
       if (review !== refreshedApproval) {
         setReview(
-          desiredChanges(latest.current).length ? refreshedApproval : undefined,
+          desiredChanges(latest.current, remote).length
+            ? refreshedApproval
+            : undefined,
         );
         return;
       }
@@ -313,6 +433,8 @@ export function useWbs(opened: Plan, store: PlanStore) {
       }
 
       setReview(undefined);
+      const approved = latest.current;
+      await commit({ ...approved, tasks: plannedTasks(approved, remote) });
       for (const task of latest.current.tasks) {
         if (task.number > 0) continue;
         const draft = latest.current;
@@ -360,6 +482,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
           remote.project.id,
           current.base,
           current.tasks,
+          remote.settings ? remote.scheduleFields : undefined,
         );
         if (!step) break;
         await waitForWrite(account, signal);
@@ -367,10 +490,25 @@ export function useWbs(opened: Plan, store: PlanStore) {
         signal.throwIfAborted();
         const added = await store.writeTask(step.write, signal);
         signal.throwIfAborted();
+        const base = writtenTasks(current.base, step, added);
+        const saved = base.find(({ id }) => id === step.task.id);
+        const tasks =
+          step.write.kind === "scheduleField" && saved
+            ? current.tasks.map((task) =>
+                task.id === saved.id
+                  ? {
+                      ...task,
+                      dependencyText: saved.dependencyText,
+                      constraintText: saved.constraintText,
+                    }
+                  : task,
+              )
+            : current.tasks;
         await commit({
           ...current,
+          tasks,
           pendingWrite: undefined,
-          base: writtenTasks(current.base, step, added),
+          base,
         });
       }
 
@@ -405,11 +543,14 @@ export function useWbs(opened: Plan, store: PlanStore) {
     reviewing: review !== undefined,
     rateBlocked: clock < rateUntil,
     rateUntil,
-    review: () => setReview(approvalKey(latest.current)),
+    review: () => setReview(approvalKey(latest.current, plan)),
     closeReview: () => setReview(undefined),
     apply,
     edit,
     undo,
     choose,
+    chooseAutomaticDates,
+    saveCalendar,
+    rejectedCycle,
   };
 }
