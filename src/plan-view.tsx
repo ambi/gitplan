@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  type KeyboardEvent,
   type RefObject,
   useLayoutEffect,
   useMemo,
@@ -13,7 +14,17 @@ import {
   useState,
 } from "react";
 import { type Language, messages } from "./messages";
-import { orderTasks, type Plan, type TaskRow } from "./plan";
+import {
+  orderTasks,
+  type Plan,
+  type PlanStore,
+  type Task,
+  type TaskRow,
+} from "./plan";
+import { useWbs } from "./use-wbs";
+import { descendants, editTasks } from "./wbs";
+import { WbsPanel } from "./wbs-panel";
+import { wbsMessages } from "./wbs-messages";
 import { dayWidths, localToday, type Scale, ticks, timeline } from "./timeline";
 
 const rowHeight = 38;
@@ -23,6 +34,7 @@ const scales = ["day", "week", "month"] as const;
 
 type Props = {
   plan: Plan;
+  store: PlanStore;
   language: Language;
   headingRef: RefObject<HTMLHeadingElement | null>;
   setupSaved: boolean;
@@ -31,7 +43,8 @@ type Props = {
 };
 
 export function PlanView({
-  plan,
+  plan: opened,
+  store,
   language,
   headingRef,
   setupSaved,
@@ -39,12 +52,134 @@ export function PlanView({
   onBack,
 }: Props) {
   const text = messages[language];
+  const editText = wbsMessages[language];
+  const wbs = useWbs(opened, store);
+  const plan = wbs.plan;
+  const [editing, setEditing] = useState(false);
+  const [selected, setSelected] = useState<string>();
+  const [entry, setEntry] = useState<{
+    value: string;
+    id?: string;
+    after?: string;
+  }>();
+  const [removing, setRemoving] = useState<{ task: Task; children: number }>();
+  const focusTask = useRef<string | undefined>(undefined);
+  const entryInput = useRef<HTMLInputElement>(null);
+  const dragged = useRef<string | undefined>(undefined);
+  const repository = plan.settings?.config.defaultRepository;
+  const disabled =
+    wbs.applying ||
+    !wbs.editable ||
+    wbs.draft.conflicts.length > 0 ||
+    wbs.reviewing;
+  const activeTask = selected ? plan.tasks.get(selected) : undefined;
+
+  useLayoutEffect(() => {
+    if (entry) entryInput.current?.focus();
+    else if (focusTask.current) {
+      const buttons =
+        tablePane.current?.querySelectorAll<HTMLButtonElement>(
+          "[data-wbs-task]",
+        );
+      for (const button of buttons ?? []) {
+        if (button.dataset.wbsTask === focusTask.current) {
+          button.focus();
+          focusTask.current = undefined;
+          break;
+        }
+      }
+    }
+  });
+
+  function beginName(task?: Task, adding = false) {
+    if (disabled || (adding && !repository)) return;
+    if (task) setSelected(task.id);
+    setEntry(
+      adding
+        ? { value: "", after: task?.id }
+        : { value: task?.title ?? "", id: task?.id },
+    );
+  }
+
+  function saveName() {
+    if (!entry?.value.trim() || disabled) return;
+    if (entry.id) {
+      wbs.edit({ kind: "rename", id: entry.id, title: entry.value });
+      focusTask.current = entry.id;
+    } else if (repository) {
+      const candidate = entry.after
+        ? plan.tasks.get(entry.after)?.parent
+        : undefined;
+      const parent =
+        candidate && plan.tasks.has(candidate) ? candidate : undefined;
+      const task = {
+        id: `draft-${crypto.randomUUID()}`,
+        number: 0,
+        title: entry.value.trim(),
+        repository,
+        parent,
+        blockedBy: [],
+      };
+      wbs.edit({ kind: "add", task, after: entry.after });
+      setSelected(task.id);
+      focusTask.current = task.id;
+    }
+    setEntry(undefined);
+  }
+
+  function moveTask(task: Task, kind: "up" | "down" | "indent" | "outdent") {
+    if (disabled) return false;
+    const action = { kind, id: task.id };
+    const tasks = wbs.draft.tasks;
+    if (editTasks(tasks, action) === tasks) return false;
+    focusTask.current = task.id;
+    wbs.edit(action);
+    return true;
+  }
+
+  function removeTask(task: Task) {
+    if (disabled) return;
+    const children = descendants(wbs.draft.tasks, task.id).size - 1;
+    if (children > 0) setRemoving({ task, children });
+    else wbs.edit({ kind: "remove", id: task.id });
+  }
+
+  function taskShortcut(event: KeyboardEvent<HTMLButtonElement>, task: Task) {
+    if (disabled) return;
+    if (
+      event.key === "Tab" &&
+      moveTask(task, event.shiftKey ? "outdent" : "indent")
+    )
+      event.preventDefault();
+    if (
+      event.altKey &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      if (moveTask(task, event.key === "ArrowUp" ? "up" : "down"))
+        event.preventDefault();
+    }
+    if (event.key === "Enter" && repository) {
+      event.preventDefault();
+      beginName(task, true);
+    }
+    if (event.key === "F2") {
+      event.preventDefault();
+      beginName(task);
+    }
+    if (event.key === "Delete") {
+      event.preventDefault();
+      removeTask(task);
+    }
+  }
   const [scale, setScale] = useState<Scale>("week");
   const [left, setLeft] = useState(0);
   const [width, setWidth] = useState(800);
   const scroll = useRef<HTMLElement>(null);
   const tablePane = useRef<HTMLTableElement>(null);
   const anchor = useRef<number | null>(null);
+  const previousScale = useRef<{ first: number; dayWidth: number } | null>(
+    null,
+  );
   const [today] = useState(() => localToday(new Date()));
   const tasks = useMemo(() => orderTasks(plan.tasks), [plan]);
   const geometry = useMemo(() => timeline(tasks, today), [tasks, today]);
@@ -52,56 +187,89 @@ export function PlanView({
   const x = (day: number) => (day - geometry.first) * dayWidth;
   const chartWidth = Math.max(x(geometry.end), width);
 
-  const columns = useMemo(
-    () => [
-      column.accessor("wbs", {
-        header: "WBS",
-        cell: ({ getValue }) => (
-          <span className="wbs" title={getValue()}>
-            {getValue()}
-          </span>
-        ),
-      }),
-      column.accessor("task", {
-        id: "task",
-        header: text.table,
-        cell: ({ getValue, row }) => {
-          const task = getValue();
-          const repositoryPath = task.repository
-            .split("/")
-            .map(encodeURIComponent)
-            .join("/");
-          const label = `${task.repository}#${task.number}`;
+  const columns = [
+    column.accessor("wbs", {
+      header: "WBS",
+      cell: ({ getValue }) => (
+        <span className="wbs" title={getValue()}>
+          {getValue()}
+        </span>
+      ),
+    }),
+    column.accessor("task", {
+      id: "task",
+      header: text.table,
+      cell: ({ getValue, row }) => {
+        const task = getValue();
+        if (editing && wbs.editable) {
           return (
-            <a
-              className="task-link"
-              href={`https://github.com/${repositoryPath}/issues/${task.number}`}
-              target="_blank"
-              rel="noreferrer"
-              title={`${task.title} · ${label}`}
+            <button
+              className="task-edit"
+              data-wbs-task={task.id}
+              type="button"
+              aria-pressed={selected === task.id}
+              draggable={!disabled}
+              disabled={wbs.applying}
               style={{
                 paddingInlineStart: Math.min(row.original.depth, 8) * 13,
               }}
+              onFocus={() => setSelected(task.id)}
+              onClick={() => setSelected(task.id)}
+              onDoubleClick={() => beginName(task)}
+              onKeyDown={(event) => taskShortcut(event, task)}
+              onDragStart={(event) => {
+                dragged.current = task.id;
+                event.dataTransfer.effectAllowed = "move";
+                event.dataTransfer.setData("text/plain", task.id);
+              }}
+              onDragEnd={() => {
+                dragged.current = undefined;
+              }}
             >
               <span>{task.title}</span>
-              <small>{label}</small>
-            </a>
+              {!task.number && <small>{editText.draft}</small>}
+            </button>
           );
-        },
-      }),
-      column.accessor((row) => row.task.start, {
-        id: "start",
-        header: text.start,
-        cell: ({ getValue }) => getValue() ?? "—",
-      }),
-      column.accessor((row) => row.task.finish, {
-        id: "finish",
-        header: text.finish,
-        cell: ({ getValue }) => getValue() ?? "—",
-      }),
-    ],
-    [text],
-  );
+        }
+        if (!task.number)
+          return (
+            <span className="task-link">
+              {task.title} · {editText.draft}
+            </span>
+          );
+        const repositoryPath = task.repository
+          .split("/")
+          .map(encodeURIComponent)
+          .join("/");
+        const label = `${task.repository}#${task.number}`;
+        return (
+          <a
+            className="task-link"
+            href={`https://github.com/${repositoryPath}/issues/${task.number}`}
+            target="_blank"
+            rel="noreferrer"
+            title={`${task.title} · ${label}`}
+            style={{
+              paddingInlineStart: Math.min(row.original.depth, 8) * 13,
+            }}
+          >
+            <span>{task.title}</span>
+            <small>{label}</small>
+          </a>
+        );
+      },
+    }),
+    column.accessor((row) => row.task.start, {
+      id: "start",
+      header: text.start,
+      cell: ({ getValue }) => getValue() ?? "—",
+    }),
+    column.accessor((row) => row.task.finish, {
+      id: "finish",
+      header: text.finish,
+      cell: ({ getValue }) => getValue() ?? "—",
+    }),
+  ];
   const table = useReactTable({
     data: tasks,
     columns,
@@ -137,10 +305,17 @@ export function PlanView({
   useLayoutEffect(() => {
     const element = scroll.current;
     if (!element) return;
+    const previous = previousScale.current;
+    const currentDay =
+      anchor.current ??
+      (previous
+        ? previous.first + element.scrollLeft / previous.dayWidth + 2
+        : geometry.initial);
     element.scrollLeft = Math.max(
       0,
-      ((anchor.current ?? geometry.initial) - geometry.first - 2) * dayWidth,
+      (currentDay - geometry.first - 2) * dayWidth,
     );
+    previousScale.current = { first: geometry.first, dayWidth };
     setLeft(element.scrollLeft);
     anchor.current = null;
   }, [dayWidth, geometry]);
@@ -173,13 +348,29 @@ export function PlanView({
   const todayX = x(today) + dayWidth / 2;
 
   return (
-    <section className="plan">
+    <section
+      className="plan"
+      aria-labelledby="plan-title"
+      onKeyDown={(event) => {
+        if (
+          !editing ||
+          disabled ||
+          event.target instanceof HTMLInputElement ||
+          !(event.metaKey || event.ctrlKey)
+        )
+          return;
+        if (event.key.toLowerCase() === "z") {
+          event.preventDefault();
+          wbs.undo(event.shiftKey);
+        }
+      }}
+    >
       <div className="plan-toolbar">
         <div className="plan-heading">
           <button className="back quiet" type="button" onClick={onBack}>
             ← {text.back}
           </button>
-          <h2 ref={headingRef} tabIndex={-1}>
+          <h2 id="plan-title" ref={headingRef} tabIndex={-1}>
             {plan.project.title}
           </h2>
           <p className="secondary">{text.taskCount(tasks.length)}</p>
@@ -221,6 +412,152 @@ export function PlanView({
           </div>
         )}
       </div>
+      {(wbs.editable || wbs.changes.length > 0) && (
+        <div className="wbs-actions wbs-toolbar">
+          {wbs.editable && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditing(!editing);
+                setEntry(undefined);
+                setRemoving(undefined);
+              }}
+              disabled={wbs.applying}
+            >
+              {editing ? editText.done : editText.edit}
+            </button>
+          )}
+          {wbs.changes.length > 0 && (
+            <button
+              type="button"
+              onClick={wbs.review}
+              disabled={disabled || wbs.rateBlocked}
+            >
+              {wbs.problem ? editText.retry : editText.review}
+            </button>
+          )}
+          {(editing || wbs.changes.length > 0 || wbs.applying) && (
+            <p role="status" className="secondary">
+              {wbs.applying
+                ? editText.remaining(wbs.changes.length)
+                : wbs.changes.length
+                  ? editText.pending(wbs.changes.length)
+                  : editText.noChanges}
+            </p>
+          )}
+        </div>
+      )}
+      {editing && wbs.editable && (
+        <div className="wbs-editor">
+          <div className="wbs-actions">
+            <button
+              type="button"
+              disabled={disabled || !repository}
+              onClick={() => beginName(activeTask, true)}
+            >
+              {editText.add}
+            </button>
+            <button
+              type="button"
+              disabled={disabled || !activeTask}
+              onClick={() => beginName(activeTask)}
+            >
+              {editText.rename}
+            </button>
+            {(["up", "down", "indent", "outdent"] as const).map((kind) => (
+              <button
+                key={kind}
+                type="button"
+                disabled={
+                  disabled ||
+                  !activeTask ||
+                  editTasks(wbs.draft.tasks, { kind, id: activeTask.id }) ===
+                    wbs.draft.tasks
+                }
+                onClick={() => activeTask && moveTask(activeTask, kind)}
+              >
+                {editText[kind]}
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={disabled || !activeTask}
+              onClick={() => activeTask && removeTask(activeTask)}
+            >
+              {editText.remove}
+            </button>
+            <button
+              type="button"
+              disabled={disabled || !wbs.draft.past.length}
+              onClick={() => wbs.undo(false)}
+            >
+              {editText.undo}
+            </button>
+            <button
+              type="button"
+              disabled={disabled || !wbs.draft.future.length}
+              onClick={() => wbs.undo(true)}
+            >
+              {editText.redo}
+            </button>
+          </div>
+          <p className="secondary">{editText.instruction}</p>
+          {!repository && <p className="secondary">{editText.setupRequired}</p>}
+          {entry && (
+            <form
+              className="wbs-actions"
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveName();
+              }}
+            >
+              <label htmlFor="wbs-entry">
+                {entry.id ? editText.title : editText.addTitle}
+              </label>
+              <input
+                id="wbs-entry"
+                ref={entryInput}
+                required
+                value={entry.value}
+                disabled={disabled}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") setEntry(undefined);
+                }}
+                onChange={(event) =>
+                  setEntry({ ...entry, value: event.currentTarget.value })
+                }
+              />
+              <button type="submit" disabled={disabled || !entry.value.trim()}>
+                {editText.save}
+              </button>
+              <button type="button" onClick={() => setEntry(undefined)}>
+                {editText.cancel}
+              </button>
+            </form>
+          )}
+          {removing && (
+            <div className="wbs-actions">
+              <p>
+                {editText.removeFamily(removing.task.title, removing.children)}
+              </p>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => {
+                  wbs.edit({ kind: "remove", id: removing.task.id });
+                  setRemoving(undefined);
+                }}
+              >
+                {editText.remove}
+              </button>
+              <button type="button" onClick={() => setRemoving(undefined)}>
+                {editText.cancel}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      <WbsPanel wbs={wbs} language={language} />
       {plan.hasDrafts && (
         <p className="notice draft-help">
           {text.draftHelp}{" "}
@@ -289,6 +626,46 @@ export function PlanView({
                       className="table-row task-row"
                       key={row.original.task.id}
                       style={{ top: index * rowHeight }}
+                      onDragOver={
+                        editing
+                          ? (event) => {
+                              if (
+                                !disabled &&
+                                dragged.current &&
+                                dragged.current !== row.original.task.id
+                              ) {
+                                event.preventDefault();
+                                event.dataTransfer.dropEffect = "move";
+                              }
+                            }
+                          : undefined
+                      }
+                      onDrop={
+                        editing
+                          ? (event) => {
+                              const id = dragged.current;
+                              const target = row.original.task;
+                              if (!id || disabled) return;
+                              event.preventDefault();
+                              const bounds =
+                                event.currentTarget.getBoundingClientRect();
+                              const where =
+                                event.clientX - bounds.left > 170
+                                  ? "child"
+                                  : event.clientY <
+                                      bounds.top + bounds.height / 2
+                                    ? "before"
+                                    : "after";
+                              wbs.edit({
+                                kind: "move",
+                                id,
+                                target: target.id,
+                                where,
+                              });
+                              dragged.current = undefined;
+                            }
+                          : undefined
+                      }
                     >
                       {row.getVisibleCells().map((cell) => (
                         <td key={cell.id}>

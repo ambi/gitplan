@@ -36,7 +36,9 @@ test("PLN-1: Project の全ページから issue だけを読み、階層と依�
         data: { node: { fields: { nodes: [], pageInfo: endPage } } },
       });
     }
-    expect(query).toContain("items(first: 100, after: $after)");
+    expect(query).toContain(
+      "items(first: 100, after: $after, orderBy: {field: POSITION, direction: ASC})",
+    );
     expect(variables).toMatchObject({
       start: "Start date",
       finish: "Target date",

@@ -66,6 +66,7 @@ const ja = {
   draftGuide: "下書きを issue に変換する手順",
   projectOnGitHub: "GitHub で Project を開く",
   errorStep: {
+    issue: "タスクの反映でエラーが発生しました。",
     file: "設定ファイルを保存できませんでした。",
     field: "Project のフィールドを追加できませんでした。",
     readme: "Project README に追記できませんでした。",
@@ -91,6 +92,8 @@ const ja = {
       "Project README の設定先か、共有設定ファイルの内容を確認してください。",
     setupChanged:
       "確認後に Project または設定ファイルが変わりました。開き直して変更内容を確認してください。",
+    creationUncertain:
+      "issue の作成結果を確認できません。再試行すると作成済みの issue を探します。",
     writeRejected:
       "GitHub が更新を拒否しました。権限、ブランチの保護ルール、ほかの人の更新を確認して再試行してください。",
     rate: "GitHub API の利用上限に達しました。時間をおいてから再試行してください。",
@@ -169,6 +172,7 @@ const en: typeof ja = {
   draftGuide: "How to convert draft items to issues",
   projectOnGitHub: "Open project on GitHub",
   errorStep: {
+    issue: "Could not apply the task change.",
     file: "Could not save the settings file.",
     field: "Could not add the project field.",
     readme: "Could not update the project README.",
@@ -194,6 +198,8 @@ const en: typeof ja = {
       "Check the settings location in the project README and the contents of the shared settings file.",
     setupChanged:
       "The project or settings file changed after preview. Open the project again and review the changes.",
+    creationUncertain:
+      "Issue creation could not be confirmed. Retry to check for an existing issue.",
     writeRejected:
       "GitHub rejected the update. Check permissions, branch protection, and recent changes before retrying.",
     rate: "You’ve reached a GitHub API limit. Wait before trying again.",

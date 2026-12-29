@@ -12,7 +12,29 @@ const fixture = `
   const project = { id: "project", title: "Release plan", number: 7 };
   const count = new URL(location.href).searchParams.has("large") ? 1000 : 101;
   const endPage = { hasNextPage: false, endCursor: null };
-  const setupScenario = new URL(location.href).searchParams.has("setup");
+  const scenario = new URL(location.href).searchParams;
+  const setupScenario = scenario.has("setup");
+  const wbsScenario = scenario.has("wbs");
+  const issues = [
+    { id: "a", number: 1, title: "Preparation" },
+    { id: "b", number: 2, title: "Review" },
+    { id: "c", number: 3, title: "Publish" },
+  ];
+  const membership = ["a", "b", "c"];
+  window.wbsWrites = [];
+  window.issueSearchVisible = false;
+  window.limitOrder = false;
+  if (wbsScenario) {
+    const schedule = window.setInterval;
+    window.setInterval = (callback, ms, ...args) => {
+      if (ms === 60000) window.refreshWbs = callback;
+      return schedule(callback, ms, ...args);
+    };
+  }
+  window.changeTitle = title => { issues[0].title = title; };
+  const repo = { nameWithOwner: "octo/plan" };
+  const node = issue => ({ __typename: "Issue", ...issue, repository: repo, parent: issue.parent ? { id: issue.parent } : null, blockedBy: { nodes: [] } });
+  const response = data => Response.json({ data });
   const settingsPath = ".gitplan/project/plan.json";
   let setupReadme = "Existing team notes";
   let settingsFile = null;
@@ -37,6 +59,79 @@ const fixture = `
       return Response.json({ data: { [owner]: { projectsV2: {
         nodes: [project], pageInfo: { hasNextPage: false, endCursor: null },
       } } } });
+    }
+    if (wbsScenario) {
+      if (query.includes("ProjectSetup(")) return response({
+        viewer: { id: "test-account" },
+        node: { viewerCanUpdate: true, readme: "GitPlan: " + String.fromCharCode(96) + "octo/plan/" + settingsPath + String.fromCharCode(96),
+          fields: { nodes: fields, pageInfo: endPage } },
+      });
+      if (query.includes("SettingsRepository(")) return response({ repository: {
+        ...repo, viewerPermission: "WRITE", defaultBranchRef: { name: "main", target: { oid: "head" } },
+      } });
+      if (query.includes("SettingsFile(")) return response({ repository: { object: {
+        __typename: "Blob", isTruncated: false, text: JSON.stringify({
+          version: 1, projectId: project.id, defaultRepository: "octo/plan",
+          calendar: { weekdays: [1, 2, 3, 4, 5], holidays: [], workingDays: [] },
+          anchor: { direction: "from-start", date: null },
+        }),
+      } } });
+      if (query.includes("ProjectItems(")) return response({ node: { items: {
+        nodes: membership.map(id => ({ type: "ISSUE", id: "item-" + id, content: node(issues.find(issue => issue.id === id)) })),
+        pageInfo: endPage,
+      } } });
+      if (query.includes("WbsChildOrder(")) return response({ nodes: variables.ids.map(id => ({
+        id, subIssues: { nodes: issues.filter(issue => issue.parent === id).map(({ id }) => ({ id })) },
+      })) });
+      if (query.includes("WbsIssueRepository(")) return response({ repository: { id: "repo" } });
+      if (query.includes("WbsFindCreatedIssue(")) return response({ repository: { issues: {
+        nodes: window.issueSearchVisible ? issues.filter(issue => issue.body).map(node) : [],
+        pageInfo: endPage,
+      } } });
+      if (query.includes("WbsCreateIssue(")) {
+        const { title, body } = variables.input;
+        if (!body.includes("<!-- gitplan-task:draft-")) throw new Error("Missing creation marker");
+        window.wbsWrites.push("create:" + title);
+        issues.push({ id: "new", number: 4, title, body });
+        throw new TypeError("The issue was saved but the response was lost");
+      }
+      if (query.includes("WbsWriteTask(")) {
+        const input = variables.input;
+        if (query.includes("addProjectV2ItemById(")) {
+          membership.push(input.contentId);
+          window.wbsWrites.push("add:" + input.contentId);
+          const issue = issues.find(({ id }) => id === input.contentId);
+          return response({ addProjectV2ItemById: { item: { id: "item-" + input.contentId, content: node(issue) } } });
+        }
+        if (query.includes("updateIssue(")) {
+          issues.find(({ id }) => id === input.id).title = input.title;
+          window.wbsWrites.push("rename:" + input.id);
+          return response({ updateIssue: { issue: { id: input.id } } });
+        }
+        if (query.includes("addSubIssue(")) {
+          issues.find(({ id }) => id === input.subIssueId).parent = input.issueId;
+          window.wbsWrites.push("link:" + input.issueId + ":" + input.subIssueId);
+          return response({ addSubIssue: { issue: { id: input.issueId } } });
+        }
+        if (query.includes("deleteProjectV2Item(")) {
+          membership.splice(membership.indexOf(input.itemId.slice(5)), 1);
+          window.wbsWrites.push("remove:" + input.itemId);
+          return response({ deleteProjectV2Item: { deletedItemId: input.itemId } });
+        }
+        if (query.includes("updateProjectV2ItemPosition(")) {
+          if (window.limitOrder) {
+            window.limitOrder = false;
+            return new Response(null, { status: 429, headers: { "retry-after": "1" } });
+          }
+          const id = input.itemId.slice(5);
+          membership.splice(membership.indexOf(id), 1);
+          const index = input.afterId ? membership.indexOf(input.afterId.slice(5)) + 1 : 0;
+          membership.splice(index, 0, id);
+          window.wbsWrites.push("order:" + id);
+          return response({ updateProjectV2ItemPosition: { clientMutationId: null } });
+        }
+        throw new Error("Unexpected write " + query);
+      }
     }
     if (query.includes("ProjectSetup(")) {
       return Response.json({ data: { node: {
@@ -507,3 +602,200 @@ test("PLN-2: 了承後に設定を保存し、応答が失われたあとも重�
     expect(await view.evaluate("window.setupWrites")).toEqual(writes);
   });
 }, 15_000);
+
+async function clickButton(view: Bun.WebView, label: string) {
+  const find = `[...document.querySelectorAll("button")].find(button => !button.disabled && button.textContent.trim() === ${JSON.stringify(label)})`;
+  await expect
+    .poll(() => view.evaluate(`Boolean(${find})`), { timeout: 3000 })
+    .toBe(true);
+  await view.evaluate(`(${find}).click()`);
+}
+
+async function openWbs(view: Bun.WebView, url: URL) {
+  await load(view, new URL("/mock?wbs", url));
+  await connect(view, "fixture-wbs");
+  await clickButton(view, "Open project");
+  await clickButton(view, "Edit WBS");
+}
+
+async function taskKey(
+  view: Bun.WebView,
+  id: string,
+  key: string,
+  altKey = false,
+) {
+  await view.evaluate(`(() => {
+    const button = document.querySelector('[data-wbs-task="${id}"]');
+    button.focus();
+    button.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(key)}, altKey: ${altKey}, bubbles: true, cancelable: true }));
+  })()`);
+}
+
+async function enterName(view: Bun.WebView, title: string) {
+  await expect
+    .poll(() => view.evaluate('Boolean(document.querySelector("#wbs-entry"))'))
+    .toBe(true);
+  await view.evaluate(`(() => {
+    const input = document.querySelector("#wbs-entry");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(title)});
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await clickButton(view, "Done");
+}
+
+test("WBS-1、WBS-4、SYN-2: 表の編集と履歴を復元し、確認後に子タスクごと計画から外す", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await taskKey(view, "a", "F2");
+    await enterName(view, "Prepare release");
+    await taskKey(view, "b", "Tab");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=b]").closest("tr").querySelector(".wbs").textContent',
+        ),
+      )
+      .toBe("1.1");
+    await clickButton(view, "Undo");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=b]").closest("tr").querySelector(".wbs").textContent',
+        ),
+      )
+      .toBe("2");
+    await clickButton(view, "Redo");
+    await expect
+      .poll(() =>
+        view.evaluate(`new Promise(resolve => {
+      const request = indexedDB.open("gitplan", 1);
+      request.onsuccess = () => {
+        const db = request.result;
+        const get = db.transaction("wbs").objectStore("wbs").get('["test-account","project"]');
+        get.onsuccess = () => { db.close(); resolve(get.result?.tasks.find(task => task.id === "b").parent); };
+      };
+    })`),
+      )
+      .toBe("a");
+    await openWbs(view, url);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=a]").textContent',
+        ),
+      )
+      .toBe("Prepare release");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=b]").closest("tr").querySelector(".wbs").textContent',
+        ),
+      )
+      .toBe("1.1");
+    await clickButton(view, "Prepare release");
+    await clickButton(view, "Remove from project");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"))
+      .toContain("and 1 child tasks");
+    await view.evaluate(
+      '[...document.querySelectorAll("button")].filter(button => button.textContent.trim() === "Remove from project").at(-1).click()',
+    );
+    await clickButton(view, "Review changes");
+    expect(await view.evaluate("window.wbsWrites")).toEqual([]);
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("window.wbsWrites"), { timeout: 5000 })
+      .toEqual(["remove:item-a", "remove:item-b"]);
+  });
+}, 20_000);
+
+test("SYN-1、SYN-3: 反映直前に競合を検出し、作成済みか分かるまで再送を保留する", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await taskKey(view, "a", "F2");
+    await enterName(view, "Local name");
+    await taskKey(view, "c", "Enter");
+    await enterName(view, "New task");
+    await clickButton(view, "Review changes");
+    await view.evaluate('window.changeTitle("Remote name")');
+    await clickButton(view, "Apply to GitHub");
+    await clickButton(view, "Keep GitHub’s value · Remote name");
+    expect(await view.evaluate("window.wbsWrites")).toEqual([]);
+    await clickButton(view, "Review changes");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"))
+      .toContain("Issue creation could not be confirmed");
+    await clickButton(view, "Retry applying changes");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"))
+      .toContain("Issue creation could not be confirmed");
+    expect(await view.evaluate("window.wbsWrites")).toEqual([
+      "create:New task",
+    ]);
+    await view.evaluate("window.issueSearchVisible = true");
+    await clickButton(view, "Retry applying changes");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("window.wbsWrites"), { timeout: 5000 })
+      .toEqual(["create:New task", "add:new"]);
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"))
+      .toContain("No pending changes");
+  });
+}, 20_000);
+
+test("SYN-1、SYN-3: フォーカスと定期更新で読み込み、利用上限の後は残りの順序を反映する", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await view.evaluate(
+      '(() => { window.changeTitle("Focus update"); window.dispatchEvent(new Event("focus")); })()',
+    );
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=a]").textContent',
+        ),
+      )
+      .toBe("Focus update");
+    await view.evaluate(
+      '(() => { window.changeTitle("Scheduled update"); window.refreshWbs(); })()',
+    );
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=a]").textContent',
+        ),
+      )
+      .toBe("Scheduled update");
+    await taskKey(view, "b", "Tab");
+    await taskKey(view, "c", "ArrowUp", true);
+    await clickButton(view, "Review changes");
+    await view.evaluate("window.limitOrder = true");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"), { timeout: 5000 })
+      .toContain("GitHub API limit");
+    expect(await view.evaluate("window.wbsWrites")).toEqual(["link:a:b"]);
+    expect(await view.evaluate("document.body.textContent")).toContain(
+      "1 pending changes",
+    );
+    await clickButton(view, "Retry applying changes");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("window.wbsWrites"), { timeout: 5000 })
+      .toEqual(["link:a:b", "order:c"]);
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"))
+      .toContain("No pending changes");
+    await view.evaluate('window.dispatchEvent(new Event("focus"))');
+    await expect
+      .poll(() =>
+        view.evaluate(
+          '[...document.querySelectorAll("[data-wbs-task]")].map(button => button.dataset.wbsTask)',
+        ),
+      )
+      .toEqual(["c", "a", "b"]);
+  });
+}, 20_000);

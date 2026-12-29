@@ -4,6 +4,7 @@ import { type Language, messages } from "./messages";
 import type { Plan, PlanDates, PlanStore, Project, SetupPreview } from "./plan";
 import { PlanView } from "./plan-view";
 import { SetupView } from "./setup-view";
+import { wbsMessages } from "./wbs-messages";
 import { clearToken, loadToken, saveToken } from "./token-storage";
 
 function savedToken() {
@@ -282,8 +283,10 @@ export function App() {
             resetSetup();
           }}
         />
-      ) : plan ? (
+      ) : plan && connection ? (
         <PlanView
+          key={plan.project.id}
+          store={connection.store}
           plan={plan}
           language={language}
           headingRef={title}
@@ -406,6 +409,7 @@ export function App() {
               <li>{text.classic}</li>
               <li>{text.fineGrained}</li>
               <li>{text.setupPermissions}</li>
+              <li>{wbsMessages[language].writePermissions}</li>
               <li>{text.expiration}</li>
             </ul>
             <a

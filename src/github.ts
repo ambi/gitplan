@@ -1,4 +1,5 @@
 import {
+  type IssueIdentity,
   legacyDateNames,
   type PlanDates,
   type PlanSettings,
@@ -8,6 +9,7 @@ import {
   type SetupField,
   type SetupPreview,
   type Task,
+  type TaskWrite,
 } from "./plan";
 
 type Failure =
@@ -24,9 +26,10 @@ type Failure =
   | "fieldLimit"
   | "config"
   | "setupChanged"
-  | "writeRejected";
+  | "writeRejected"
+  | "creationUncertain";
 
-export type SetupStep = "file" | "field" | "readme";
+export type SetupStep = "file" | "field" | "readme" | "issue";
 
 export class GitHubError extends Error {
   constructor(
@@ -45,6 +48,7 @@ type Page<T> = {
 };
 
 type IssueItem = {
+  id?: string;
   type: string;
   start?: { date?: string } | null;
   finish?: { date?: string } | null;
@@ -85,9 +89,10 @@ const projectItems = `
   query ProjectItems($id: ID!, $after: String, $start: String!, $finish: String!) {
     node(id: $id) {
       ... on ProjectV2 {
-        items(first: 100, after: $after) {
+        items(first: 100, after: $after, orderBy: {field: POSITION, direction: ASC}) {
           pageInfo { hasNextPage endCursor }
           nodes {
+            id
             type
             start: fieldValueByName(name: $start) {
               ... on ProjectV2ItemFieldDateValue { date }
@@ -144,6 +149,7 @@ const reservedDateNames = new Set(
 
 const projectSetup = `
   query ProjectSetup($id: ID!, $after: String) {
+    viewer { id }
     node(id: $id) {
       ... on ProjectV2 {
         readme
@@ -393,6 +399,93 @@ async function collectPages<T>(
   }
 }
 
+const issueIdentity = "id number repository { nameWithOwner }";
+type WrittenIssue = {
+  id: string;
+  number: number;
+  repository: { nameWithOwner: string };
+};
+
+function creationMarker(id: string) {
+  return `<!-- gitplan-task:${id} -->`;
+}
+
+function writtenIssue(issue: WrittenIssue): IssueIdentity {
+  return {
+    id: issue.id,
+    number: issue.number,
+    repository: issue.repository.nameWithOwner,
+  };
+}
+
+function taskMutation(change: TaskWrite) {
+  switch (change.kind) {
+    case "add":
+      return {
+        field: "addProjectV2ItemById",
+        inputType: "AddProjectV2ItemByIdInput",
+        input: { projectId: change.project, contentId: change.issue },
+        selection:
+          "item { id content { ... on Issue { title parent { id } } } }",
+      };
+    case "remove":
+      return {
+        field: "deleteProjectV2Item",
+        inputType: "DeleteProjectV2ItemInput",
+        input: { projectId: change.project, itemId: change.item },
+        selection: "deletedItemId",
+      };
+    case "rename":
+      return {
+        field: "updateIssue",
+        inputType: "UpdateIssueInput",
+        input: { id: change.issue, title: change.title },
+        selection: "issue { id }",
+      };
+    case "link":
+      return {
+        field: "addSubIssue",
+        inputType: "AddSubIssueInput",
+        input: {
+          issueId: change.parent,
+          subIssueId: change.issue,
+          replaceParent: true,
+        },
+        selection: "issue { id }",
+      };
+    case "unlink":
+      return {
+        field: "removeSubIssue",
+        inputType: "RemoveSubIssueInput",
+        input: { issueId: change.parent, subIssueId: change.issue },
+        selection: "issue { id }",
+      };
+    case "orderRoot":
+      return {
+        field: "updateProjectV2ItemPosition",
+        inputType: "UpdateProjectV2ItemPositionInput",
+        input: {
+          projectId: change.project,
+          itemId: change.item,
+          afterId: change.after,
+        },
+        selection: "clientMutationId",
+      };
+    case "orderChild":
+      return {
+        field: "reprioritizeSubIssue",
+        inputType: "ReprioritizeSubIssueInput",
+        input: {
+          issueId: change.parent,
+          subIssueId: change.issue,
+          afterId: change.after,
+          beforeId: change.before,
+        },
+        selection: "issue { id }",
+      };
+  }
+}
+
 export function createGitHubStore(
   token: string,
   send: (url: string, init: RequestInit) => Promise<Response> = fetch,
@@ -430,7 +523,13 @@ export function createGitHubStore(
       const error = failure(response, body?.errors ?? []);
       if (!step) throw error;
       const kind =
-        error.kind === "network" && body?.errors?.length
+        error.kind === "network" &&
+        body?.errors?.length &&
+        (!query.includes("mutation WbsCreateIssue") ||
+          body.errors.every(
+            ({ type }) =>
+              type === "UNPROCESSABLE" || type === "VALIDATION_FAILED",
+          ))
           ? "writeRejected"
           : error.kind;
       throw new GitHubError(kind, error.retryAt, step, field);
@@ -440,12 +539,15 @@ export function createGitHubStore(
 
   async function readProjectSetup(project: Project, signal?: AbortSignal) {
     let info: ProjectSetup | undefined;
+    let viewerId: string | undefined;
     const fields = await collectPages(async (after) => {
-      const { node } = await request<{
+      const { node, viewer } = await request<{
+        viewer?: { id: string };
         node: (ProjectSetup & { fields: Page<ProjectField> }) | null;
       }>(projectSetup, { id: project.id, after }, signal);
       if (!node?.fields) throw new GitHubError("permissions");
       info ??= node;
+      viewerId ??= viewer?.id;
       return node.fields;
     });
     return {
@@ -453,6 +555,7 @@ export function createGitHubStore(
       readme: info?.readme ?? "",
       url: info?.url,
       viewerCanUpdate: info?.viewerCanUpdate ?? false,
+      viewerId,
     };
   }
 
@@ -636,6 +739,7 @@ export function createGitHubStore(
         if (issue?.__typename !== "Issue") throw new GitHubError("permissions");
         tasks.set(issue.id, {
           id: issue.id,
+          itemId: item.id,
           title: issue.title,
           number: issue.number,
           repository: issue.repository.nameWithOwner,
@@ -647,15 +751,149 @@ export function createGitHubStore(
           finish: item.finish?.date,
         });
       }
+      const parents = new Set<string>();
+      for (const task of tasks.values()) {
+        if (task.parent && tasks.has(task.parent)) parents.add(task.parent);
+      }
+      const ordered = new Map<string, Task>();
+      const parentIds = [...parents];
+      for (
+        let offset = 0;
+        snapshot.viewerId && offset < parentIds.length;
+        offset += 25
+      ) {
+        const { nodes } = await request<{
+          nodes: ({
+            id: string;
+            subIssues: { nodes: ({ id: string } | null)[] };
+          } | null)[];
+        }>(
+          `query WbsChildOrder($ids: [ID!]!) {
+            nodes(ids: $ids) { ... on Issue { id subIssues(first: 100) { nodes { id } } } }
+          }`,
+          { ids: parentIds.slice(offset, offset + 25) },
+          signal,
+        );
+        for (const parent of nodes) {
+          for (const child of parent?.subIssues.nodes ?? []) {
+            const task = child && tasks.get(child.id);
+            if (task && task.parent === parent?.id) ordered.set(task.id, task);
+          }
+        }
+      }
+      for (const [id, task] of tasks) ordered.set(id, task);
       return {
         project,
-        tasks,
+        tasks: ordered,
+        viewerId: snapshot.viewerId,
         projectUrl: snapshot.url,
         canInitialize: snapshot.viewerCanUpdate,
         availableDateFields,
         hasDrafts: items.some((item) => item.type === "DRAFT_ISSUE"),
         settings,
       };
+    },
+
+    async createIssue(task, signal) {
+      const [owner, name] = task.repository.split("/");
+      const { repository } = await request<{
+        repository: { id: string } | null;
+      }>(
+        `query WbsIssueRepository($owner: String!, $name: String!) {
+          repository(owner: $owner, name: $name) { id }
+        }`,
+        { owner, name },
+        signal,
+      );
+      if (!repository) throw new GitHubError("permissions");
+      const { createIssue } = await request<{
+        createIssue: { issue: WrittenIssue | null } | null;
+      }>(
+        `mutation WbsCreateIssue($input: CreateIssueInput!) {
+          createIssue(input: $input) { issue { ${issueIdentity} } }
+        }`,
+        {
+          input: {
+            repositoryId: repository.id,
+            title: task.title,
+            body: creationMarker(task.id),
+          },
+        },
+        signal,
+        "issue",
+      ).catch((error: unknown) => {
+        if (error instanceof GitHubError && error.kind === "network") {
+          throw new GitHubError("creationUncertain");
+        }
+        throw error;
+      });
+      if (!createIssue?.issue) throw new GitHubError("creationUncertain");
+      return writtenIssue(createIssue.issue);
+    },
+
+    async findCreatedIssue(task, signal) {
+      const [owner, name] = task.repository.split("/");
+      let after: string | null = null;
+      const cursors = new Set<string>();
+      while (true) {
+        const result: {
+          repository: { issues: Page<WrittenIssue & { body: string }> } | null;
+        } = await request(
+          `query WbsFindCreatedIssue($owner: String!, $name: String!, $after: String) {
+              repository(owner: $owner, name: $name) {
+                issues(first: 100, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
+                  nodes { ${issueIdentity} body }
+                  pageInfo { hasNextPage endCursor }
+                }
+              }
+            }`,
+          { owner, name, after },
+          signal,
+        );
+        if (!result.repository) throw new GitHubError("permissions");
+        const { nodes, pageInfo } = result.repository.issues;
+        const match = nodes.find((issue) =>
+          issue?.body.includes(creationMarker(task.id)),
+        );
+        if (match) return writtenIssue(match);
+        if (!pageInfo.hasNextPage) return undefined;
+        after = pageInfo.endCursor;
+        if (!after || cursors.has(after)) throw new GitHubError("network");
+        cursors.add(after);
+      }
+    },
+
+    async writeTask(change, signal) {
+      const { field, inputType, input, selection } = taskMutation(change);
+      const result = await request<
+        Record<
+          string,
+          {
+            item?: {
+              id: string;
+              content?: { title?: string; parent?: { id: string } };
+            };
+          } | null
+        >
+      >(
+        `mutation WbsWriteTask($input: ${inputType}!) {
+          ${field}(input: $input) { ${selection} }
+        }`,
+        { input },
+        signal,
+        "issue",
+      );
+      const written = result[field];
+      if (!written) throw new GitHubError("network");
+      if (change.kind === "add" && !written.item?.id)
+        throw new GitHubError("network");
+      return written.item
+        ? {
+            itemId: written.item.id,
+            parent: written.item.content?.parent?.id,
+            title: written.item.content?.title,
+          }
+        : undefined;
     },
 
     async previewSetup(project, repository, dateSelection, signal) {
