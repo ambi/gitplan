@@ -3,7 +3,6 @@ const ja = {
   connectTitle: "GitHub に接続",
   connectIntro: "GitHub Project を開き、タスクと日程を確認できます。",
   github: "GitHub",
-  readOnly: "読み取り専用",
   token: "個人アクセストークン",
   tokenPlaceholder: "GitHub のトークンを貼り付け",
   remember: "このブラウザにトークンを保存する",
@@ -14,7 +13,7 @@ const ja = {
   classic:
     "個人の Project には classic を使い、repo と read:project を選びます。",
   fineGrained:
-    "組織の Project には fine-grained を使い、組織の Projects と対象リポジトリの Issues に読み取り権限を付けます。組織の承認が必要な場合があります。",
+    "組織の Project には fine-grained を使い、組織の Projects と対象リポジトリの Issues に読み取り権限を付けます。組織の承認が必要な場合があります。共有設定を開く場合は、設定用リポジトリの Contents にも読み取り権限を付けます。",
   expiration: "トークンには有効期限を設定してください。",
   openGitHub: "GitHub で作成手順を開く",
   connect: "接続",
@@ -41,14 +40,56 @@ const ja = {
   table: "タスク",
   start: "開始日",
   finish: "終了日",
-  emptyPlan:
-    "この Project に表示できる issue はありません。下書きは GitHub で issue に変換できます。",
+  emptyPlan: "この Project に表示できる issue はありません。",
   taskCount: (count: number) => `${count.toLocaleString("ja")} 件のタスク`,
+  setup: "計画を初期設定",
+  setupIntro: "設定を共有するリポジトリを指定してください。",
+  setupRepository: "設定用リポジトリ（owner/repo）",
+  setupPermissions:
+    "Project の編集権限と、設定用リポジトリの Contents への書き込み権限が必要です。classic トークンでは project と repo を使います。",
+  setupPreview: "変更内容を確認",
+  setupSave: "了承して GitHub に保存",
+  setupRetry: "保存を再試行",
+  setupSaving: "GitHub に保存中…",
+  setupBack: "計画に戻る",
+  setupEdit: "保存先を指定し直す",
+  setupNewFields: "追加するフィールド",
+  setupReuseDates: "流用する日付フィールド",
+  setupFile: "作成する設定ファイル",
+  setupExistingFile: "使う設定ファイル",
+  setupReadme: "Project README への追記",
+  setupShared: (repository: string) => `共有設定 · ${repository}`,
+  setupSuccess: "計画の初期設定を保存しました。",
+  draftHelp:
+    "Project に下書きがあります。GitHub の項目メニューで「Convert to issue」を選び、リポジトリを指定すると計画に表示できます。",
+  draftGuide: "下書きを issue に変換する手順",
+  projectOnGitHub: "GitHub で Project を開く",
+  errorStep: {
+    file: "設定ファイルを保存できませんでした。",
+    field: "Project のフィールドを追加できませんでした。",
+    readme: "Project README に追記できませんでした。",
+  },
   errors: {
     token:
       "トークンが無効か期限切れです。GitHub で確認し、使えるトークンで接続し直してください。",
     permissions:
-      "Project または issue を読む権限がありません。トークンの権限、組織名、組織の承認を確認してください。",
+      "GitHub のデータにアクセスできません。Project、issue、設定用リポジトリへの権限と、組織の承認を確認してください。",
+    repository: "設定用リポジトリは owner/repo の形式で入力してください。",
+    projectWrite:
+      "Project を編集できません。Project の編集権限とトークンの Projects 権限を確認してください。",
+    repositoryWrite: "設定用リポジトリへの書き込み権限が必要です。",
+    emptyRepository:
+      "設定用リポジトリのデフォルトブランチが見つかりません。先に GitHub で最初のコミットを作ってください。",
+    fieldConflict:
+      "同じ名前のフィールドが複数あるか、型や選択肢が一致しません。GitHub で確認してください。",
+    fieldLimit:
+      "必要なフィールドを追加すると Project のフィールド数の上限を超えます。",
+    config:
+      "Project README の設定先か、共有設定ファイルの内容を確認してください。",
+    setupChanged:
+      "確認後に Project または設定ファイルが変わりました。開き直して変更内容を確認してください。",
+    writeRejected:
+      "GitHub が更新を拒否しました。権限、ブランチの保護ルール、ほかの人の更新を確認して再試行してください。",
     rate: "GitHub API の利用上限に達しました。時間をおいてから再試行してください。",
     network:
       "GitHub との通信に失敗しました。インターネット接続や GitHub の稼働状況を確認し、再試行してください。",
@@ -61,7 +102,6 @@ const en: typeof ja = {
   connectTitle: "Connect to GitHub",
   connectIntro: "Open a GitHub Project to see your tasks and schedule.",
   github: "GitHub",
-  readOnly: "Read only",
   token: "Personal access token",
   tokenPlaceholder: "Paste your GitHub token",
   remember: "Remember this token in this browser",
@@ -72,7 +112,7 @@ const en: typeof ja = {
   classic:
     "For personal projects, use a classic token with the repo and read:project scopes.",
   fineGrained:
-    "For organization projects, use a fine-grained token with read access to the organization's Projects and the selected repositories' Issues. Your organization may require approval.",
+    "For organization projects, use a fine-grained token with read access to the organization's Projects and the selected repositories' Issues. Your organization may require approval. To open shared settings, also grant read access to Contents in the settings repository.",
   expiration: "Set an expiration date for your token.",
   openGitHub: "Open token setup instructions on GitHub",
   connect: "Connect",
@@ -99,15 +139,57 @@ const en: typeof ja = {
   table: "Tasks",
   start: "Start",
   finish: "Finish",
-  emptyPlan:
-    "There are no issues to display in this project. You can convert draft items to issues on GitHub.",
+  emptyPlan: "There are no issues to display in this project.",
   taskCount: (count) =>
     `${count.toLocaleString("en")} ${count === 1 ? "task" : "tasks"}`,
+  setup: "Set up plan",
+  setupIntro: "Choose the repository that will hold the shared plan settings.",
+  setupRepository: "Settings repository (owner/repo)",
+  setupPermissions:
+    "You need permission to edit the project and write access to Contents in the settings repository. For a classic token, use the project and repo scopes.",
+  setupPreview: "Preview changes",
+  setupSave: "Approve and save to GitHub",
+  setupRetry: "Retry saving",
+  setupSaving: "Saving to GitHub…",
+  setupBack: "Back to plan",
+  setupEdit: "Choose a repository again",
+  setupNewFields: "Fields to add",
+  setupReuseDates: "Date fields to reuse",
+  setupFile: "Settings file to create",
+  setupExistingFile: "Settings file to use",
+  setupReadme: "Line to add to the project README",
+  setupShared: (repository: string) => `Shared settings · ${repository}`,
+  setupSuccess: "Plan setup was saved.",
+  draftHelp:
+    "This project has draft items. On GitHub, choose Convert to issue from the item menu and select a repository to include the item in the plan.",
+  draftGuide: "How to convert draft items to issues",
+  projectOnGitHub: "Open project on GitHub",
+  errorStep: {
+    file: "Could not save the settings file.",
+    field: "Could not add the project field.",
+    readme: "Could not update the project README.",
+  },
   errors: {
     token:
       "Your token is invalid or expired. Check it on GitHub and reconnect with a valid token.",
     permissions:
-      "Your token cannot read this project or its issues. Check its permissions, the organization name, and any required approval.",
+      "Your token cannot access GitHub data. Check its permissions for the project, its issues, and the settings repository, including any required approval.",
+    repository: "Enter the settings repository as owner/repo.",
+    projectWrite:
+      "Check that you can edit this project and that your token has write access to Projects.",
+    repositoryWrite: "You need write access to the settings repository.",
+    emptyRepository:
+      "The settings repository has no default branch. Create its first commit on GitHub.",
+    fieldConflict:
+      "A field name is duplicated or its type or options do not match. Check the field on GitHub.",
+    fieldLimit:
+      "Adding the required fields would exceed the project’s field limit.",
+    config:
+      "Check the settings location in the project README and the contents of the shared settings file.",
+    setupChanged:
+      "The project or settings file changed after preview. Open the project again and review the changes.",
+    writeRejected:
+      "GitHub rejected the update. Check permissions, branch protection, and recent changes before retrying.",
     rate: "You’ve reached a GitHub API limit. Wait before trying again.",
     network:
       "GitHub could not be reached. Check your internet connection or GitHub’s status and try again.",

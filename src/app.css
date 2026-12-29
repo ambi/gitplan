@@ -152,6 +152,11 @@ main {
   font-weight: 650;
   font-size: 0.875rem;
 }
+.setup-preview p,
+.setup-preview ul {
+  margin: 0;
+}
+
 .setup-card h2 + p {
   margin-top: 10px;
 }
@@ -449,4 +454,18 @@ main {
     padding-inline: 3px;
     font-size: 0.65rem;
   }
+}
+
+.setup-preview h3 {
+  margin: 0 0 0.35rem;
+  font-size: 1rem;
+}
+
+.setup-preview pre {
+  margin: 0.4rem 0 0;
+  padding: 0.75rem;
+  border: 1px solid currentColor;
+  border-radius: 0.4rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

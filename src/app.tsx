@@ -1,8 +1,9 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
 import { createGitHubStore, GitHubError } from "./github";
 import { type Language, messages } from "./messages";
-import type { Plan, PlanStore, Project } from "./plan";
+import type { Plan, PlanStore, Project, SetupPreview } from "./plan";
 import { PlanView } from "./plan-view";
+import { SetupView } from "./setup-view";
 import { clearToken, loadToken, saveToken } from "./token-storage";
 
 function savedToken() {
@@ -32,6 +33,9 @@ export function App() {
   const [connection, setConnection] = useState<Connection | null>(null);
   const [selectedId, setSelectedId] = useState("");
   const [plan, setPlan] = useState<Plan | null>(null);
+  const [settingUp, setSettingUp] = useState(false);
+  const [preview, setPreview] = useState<SetupPreview | null>(null);
+  const [setupSaved, setSetupSaved] = useState(false);
   const [pending, setPending] = useState(false);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [removed, setRemoved] = useState(false);
@@ -45,13 +49,26 @@ export function App() {
     document.documentElement.lang = language;
   }, [language]);
 
+  const screen = settingUp
+    ? preview
+      ? "preview"
+      : "setup"
+    : plan
+      ? "plan"
+      : connection
+        ? "projects"
+        : "connect";
   useEffect(() => {
-    if (plan || connection) title.current?.focus();
+    if (screen !== "connect") title.current?.focus();
+  }, [screen]);
+
+  useEffect(() => {
     if (!plan || openStarted.current === null) return;
     const start = openStarted.current;
     let secondFrame = 0;
     const firstFrame = requestAnimationFrame(() => {
       secondFrame = requestAnimationFrame(() => {
+        openStarted.current = null;
         performance.clearMeasures("gitplan:open-project");
         performance.measure("gitplan:open-project", {
           start,
@@ -63,7 +80,7 @@ export function App() {
       cancelAnimationFrame(firstFrame);
       cancelAnimationFrame(secondFrame);
     };
-  }, [connection, plan]);
+  }, [plan]);
 
   async function run(action: (signal: AbortSignal) => Promise<void>) {
     if (operation.current) return;
@@ -121,6 +138,7 @@ export function App() {
     setPending(false);
     setConnection(null);
     setPlan(null);
+    resetSetup();
     setRemember(false);
     if (tokenInput.current) tokenInput.current.value = "";
     try {
@@ -152,10 +170,48 @@ export function App() {
     setFeedback(null);
     setConnection(null);
     setPlan(null);
+    resetSetup();
+  }
+
+  function resetSetup() {
+    setSettingUp(false);
+    setPreview(null);
+    setSetupSaved(false);
+  }
+
+  function previewSetup(repository: string) {
+    if (!connection || !plan) return;
+    void run(async (signal) => {
+      const result = await connection.store.previewSetup(
+        plan.project,
+        repository,
+        signal,
+      );
+      if (!signal.aborted) setPreview(result);
+    });
+  }
+
+  function saveSetup() {
+    if (!connection || !plan || !preview) return;
+    void run(async (signal) => {
+      const settings = await connection.store.initializePlan(preview, signal);
+      if (signal.aborted) return;
+      setPlan({ ...plan, settings });
+      resetSetup();
+      setSetupSaved(true);
+    });
   }
 
   const alert = feedback && (
     <p className="notice error" role="alert">
+      {feedback instanceof GitHubError && feedback.step && (
+        <>{text.errorStep[feedback.step]} </>
+      )}
+      {feedback instanceof GitHubError && feedback.field && (
+        <>
+          <code>{feedback.field}</code>{" "}
+        </>
+      )}
       {feedback === "storage" ? text.storage : text.errors[feedback.kind]}
       {feedback instanceof GitHubError && feedback.retryAt !== undefined && (
         <>
@@ -172,7 +228,7 @@ export function App() {
   );
 
   return (
-    <main className={plan ? "workspace" : "setup"}>
+    <main className={plan && !settingUp ? "workspace" : "setup"}>
       <header className="app-header">
         <div className="brand">
           <span className="brand-icon" aria-hidden="true">
@@ -205,12 +261,35 @@ export function App() {
           </select>
         </div>
       </header>
-      {plan ? (
+      {plan && settingUp ? (
+        <SetupView
+          text={text}
+          headingRef={title}
+          preview={preview}
+          feedback={alert}
+          pending={pending}
+          onPreview={previewSetup}
+          onSave={saveSetup}
+          onEdit={() => {
+            setFeedback(null);
+            setPreview(null);
+          }}
+          onBack={() => {
+            setFeedback(null);
+            resetSetup();
+          }}
+        />
+      ) : plan ? (
         <PlanView
           plan={plan}
           language={language}
           headingRef={title}
-          onBack={() => setPlan(null)}
+          setupSaved={setupSaved}
+          onSetup={() => setSettingUp(true)}
+          onBack={() => {
+            setPlan(null);
+            resetSetup();
+          }}
         />
       ) : connection ? (
         <section className="setup-card">
@@ -255,7 +334,6 @@ export function App() {
         <section className="setup-card">
           <div className="connection-meta">
             <span>{text.github}</span>
-            <span>{text.readOnly}</span>
           </div>
           <h2>{text.connectTitle}</h2>
           <p className="secondary">{text.connectIntro}</p>
@@ -324,6 +402,7 @@ export function App() {
             <ul>
               <li>{text.classic}</li>
               <li>{text.fineGrained}</li>
+              <li>{text.setupPermissions}</li>
               <li>{text.expiration}</li>
             </ul>
             <a
