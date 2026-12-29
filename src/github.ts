@@ -1,10 +1,13 @@
-import type {
-  PlanSettings,
-  PlanStore,
-  Project,
-  SetupField,
-  SetupPreview,
-  Task,
+import {
+  legacyDateNames,
+  type PlanDates,
+  type PlanSettings,
+  type PlanStore,
+  plannedDateNames,
+  type Project,
+  type SetupField,
+  type SetupPreview,
+  type Task,
 } from "./plan";
 
 type Failure =
@@ -16,6 +19,7 @@ type Failure =
   | "projectWrite"
   | "repositoryWrite"
   | "emptyRepository"
+  | "sameDateField"
   | "fieldConflict"
   | "fieldLimit"
   | "config"
@@ -78,20 +82,17 @@ const organizationProjects = `
 `;
 
 const projectItems = `
-  query ProjectItems($id: ID!, $after: String) {
+  query ProjectItems($id: ID!, $after: String, $start: String!, $finish: String!) {
     node(id: $id) {
       ... on ProjectV2 {
-        readme
-        url
-        viewerCanUpdate
         items(first: 100, after: $after) {
           pageInfo { hasNextPage endCursor }
           nodes {
             type
-            start: fieldValueByName(name: "Start date") {
+            start: fieldValueByName(name: $start) {
               ... on ProjectV2ItemFieldDateValue { date }
             }
-            finish: fieldValueByName(name: "Target date") {
+            finish: fieldValueByName(name: $finish) {
               ... on ProjectV2ItemFieldDateValue { date }
             }
             content {
@@ -112,27 +113,41 @@ const projectItems = `
   }
 `;
 
-const setupFields: readonly SetupField[] = [
-  { name: "Start date", dataType: "DATE" },
-  { name: "Target date", dataType: "DATE" },
-  { name: "GP Dependencies", dataType: "TEXT" },
-  { name: "GP Duration", dataType: "NUMBER" },
-  { name: "GP Progress", dataType: "NUMBER" },
+const taskFields: readonly (SetupField & { legacy: string })[] = [
   {
-    name: "GP Mode",
+    name: "GitPlan Dependency Type and Lag",
+    dataType: "TEXT",
+    legacy: "GP Dependencies",
+  },
+  { name: "Duration (workdays)", dataType: "NUMBER", legacy: "GP Duration" },
+  { name: "Progress (%)", dataType: "NUMBER", legacy: "GP Progress" },
+  {
+    name: "Scheduling Mode",
     dataType: "SINGLE_SELECT",
     options: ["asap", "alap", "manual"],
+    legacy: "GP Mode",
   },
-  { name: "GP Constraint", dataType: "TEXT" },
-  { name: "GP Deadline", dataType: "DATE" },
-  { name: "GP Actual Finish", dataType: "DATE" },
+  {
+    name: "GitPlan Schedule Constraints",
+    dataType: "TEXT",
+    legacy: "GP Constraint",
+  },
+  { name: "Deadline", dataType: "DATE", legacy: "GP Deadline" },
+  { name: "Actual Finish", dataType: "DATE", legacy: "GP Actual Finish" },
 ];
+
+const reservedDateNames = new Set(
+  taskFields
+    .filter(({ dataType }) => dataType === "DATE")
+    .flatMap(({ name, legacy }) => [name.toLowerCase(), legacy.toLowerCase()]),
+);
 
 const projectSetup = `
   query ProjectSetup($id: ID!, $after: String) {
     node(id: $id) {
       ... on ProjectV2 {
         readme
+        url
         viewerCanUpdate
         fields(first: 100, after: $after) {
           pageInfo { hasNextPage endCursor }
@@ -172,7 +187,11 @@ type ProjectField = {
   dataType: string;
   options?: { name: string }[];
 };
-type ProjectSetup = { readme: string | null; viewerCanUpdate: boolean };
+type ProjectSetup = {
+  readme: string | null;
+  url?: string;
+  viewerCanUpdate: boolean;
+};
 type Repository = {
   nameWithOwner: string;
   viewerPermission: string | null;
@@ -212,7 +231,7 @@ function parseSettings(contents: string, projectId: string): PlanSettings {
   } catch {
     throw new GitHubError("config");
   }
-  const { calendar, anchor, defaultRepository } = settings ?? {};
+  const { calendar, anchor, defaultRepository, dateFields } = settings ?? {};
   if (
     settings?.version !== 1 ||
     settings.projectId !== projectId ||
@@ -228,11 +247,25 @@ function parseSettings(contents: string, projectId: string): PlanSettings {
     ![...calendar.holidays, ...calendar.workingDays].every(isDate) ||
     (anchor?.direction !== "from-start" &&
       anchor?.direction !== "from-finish") ||
-    (anchor.date !== null && !isDate(anchor.date))
+    (anchor.date !== null && !isDate(anchor.date)) ||
+    (dateFields !== undefined &&
+      (typeof dateFields?.start !== "string" ||
+        !dateFields.start ||
+        typeof dateFields?.finish !== "string" ||
+        !dateFields.finish ||
+        dateFields.start.toLowerCase() === dateFields.finish.toLowerCase()))
   ) {
     throw new GitHubError("config");
   }
-  return { version: 1, projectId, calendar, anchor, defaultRepository };
+  return {
+    ...settings,
+    version: 1,
+    projectId,
+    calendar,
+    anchor,
+    defaultRepository,
+    dateFields,
+  };
 }
 
 function isDate(value: unknown): value is string {
@@ -249,8 +282,25 @@ function initialSettings(projectId: string, repository: string): PlanSettings {
   };
 }
 
-function missingFields(existing: ProjectField[]) {
-  const missing = setupFields.filter((required) => {
+function requiredFields(
+  existing: ProjectField[],
+  dates: PlanDates,
+): SetupField[] {
+  return [
+    { name: dates.start, dataType: "DATE" },
+    { name: dates.finish, dataType: "DATE" },
+    ...taskFields.map(({ legacy, ...field }) => {
+      const hasNewName = existing.some(
+        ({ name }) => name.toLowerCase() === field.name.toLowerCase(),
+      );
+      const hasOldName = existing.some(({ name }) => name === legacy);
+      return hasNewName || !hasOldName ? field : { ...field, name: legacy };
+    }),
+  ];
+}
+
+function missingFields(existing: ProjectField[], requiredFields: SetupField[]) {
+  const missing = requiredFields.filter((required) => {
     const matches = existing.filter(
       (field) => field.name.toLowerCase() === required.name.toLowerCase(),
     );
@@ -389,17 +439,21 @@ export function createGitHubStore(
   }
 
   async function readProjectSetup(project: Project, signal?: AbortSignal) {
-    let readme = "";
+    let info: ProjectSetup | undefined;
     const fields = await collectPages(async (after) => {
       const { node } = await request<{
         node: (ProjectSetup & { fields: Page<ProjectField> }) | null;
       }>(projectSetup, { id: project.id, after }, signal);
-      if (!node?.fields || !node.viewerCanUpdate)
-        throw new GitHubError("projectWrite");
-      readme = node.readme ?? "";
+      if (!node?.fields) throw new GitHubError("permissions");
+      info ??= node;
       return node.fields;
     });
-    return { fields, readme };
+    return {
+      fields,
+      readme: info?.readme ?? "",
+      url: info?.url,
+      viewerCanUpdate: info?.viewerCanUpdate ?? false,
+    };
   }
 
   async function readSettingsRepository(
@@ -447,6 +501,7 @@ export function createGitHubStore(
   async function inspectSetup(
     project: Project,
     repository: string,
+    dateSelection: PlanDates,
     signal?: AbortSignal,
   ) {
     const path = settingsPath(project);
@@ -458,33 +513,63 @@ export function createGitHubStore(
     if (linked && linked.toLowerCase() !== storage.repository.toLowerCase()) {
       throw new GitHubError("setupChanged");
     }
-    const fields = missingFields(snapshot.fields);
-    const config =
-      storage.contents === null
-        ? initialSettings(project.id, storage.repository)
-        : parseSettings(storage.contents, project.id);
+    if (!snapshot.viewerCanUpdate) throw new GitHubError("projectWrite");
+
+    const dateFields: PlanDates = {
+      start: dateSelection.start || plannedDateNames.start,
+      finish: dateSelection.finish || plannedDateNames.finish,
+    };
     if (
-      storage.contents === null &&
-      (linked ||
-        !["ADMIN", "MAINTAIN", "WRITE"].includes(storage.permission ?? ""))
+      dateFields.start.toLowerCase() === dateFields.finish.toLowerCase() ||
+      Object.values(dateFields).some((name) =>
+        reservedDateNames.has(name.toLowerCase()),
+      )
     ) {
-      throw new GitHubError(linked ? "config" : "repositoryWrite");
+      throw new GitHubError("sameDateField");
     }
+    for (const name of Object.values(dateSelection)) {
+      if (
+        name &&
+        !snapshot.fields.some(
+          (field) => field.name === name && field.dataType === "DATE",
+        )
+      ) {
+        throw new GitHubError("setupChanged");
+      }
+    }
+    const required = requiredFields(snapshot.fields, dateFields);
+    const fields = missingFields(snapshot.fields, required);
+    const previous = storage.contents;
+    if (linked && previous === null) throw new GitHubError("config");
+    const stored =
+      previous === null
+        ? initialSettings(project.id, storage.repository)
+        : parseSettings(previous, project.id);
+    const sameDates =
+      stored.dateFields?.start === dateFields.start &&
+      stored.dateFields.finish === dateFields.finish;
+    if (linked && !sameDates) throw new GitHubError("setupChanged");
+    if (
+      !sameDates &&
+      !["ADMIN", "MAINTAIN", "WRITE"].includes(storage.permission ?? "")
+    ) {
+      throw new GitHubError("repositoryWrite");
+    }
+    const config = { ...stored, dateFields };
+    const contents =
+      sameDates && previous !== null
+        ? previous
+        : `${JSON.stringify(config, null, 2)}\n`;
     const preview: SetupPreview = {
       project,
       repository: storage.repository,
       branch: storage.branch,
       path,
-      file: {
-        contents: storage.contents ?? `${JSON.stringify(config, null, 2)}\n`,
-        create: storage.contents === null,
-      },
+      file: { contents, previous },
       readmeLine: linked ? null : `GitPlan: \`${storage.repository}/${path}\``,
       fields,
-      reusedDates: setupFields
-        .slice(0, 2)
-        .filter((date) => !fields.includes(date))
-        .map(({ name }) => name),
+      dateSelection,
+      dateFields,
     };
     return { preview, storage, config };
   }
@@ -507,15 +592,39 @@ export function createGitHubStore(
     },
 
     async readPlan(project, signal) {
-      let projectInfo: (ProjectSetup & { url?: string }) | undefined;
+      const snapshot = await readProjectSetup(project, signal);
+      const path = settingsPath(project);
+      const repository = linkedRepository(snapshot.readme, path);
+      const availableDateFields = snapshot.fields
+        .filter(
+          ({ dataType, name }) =>
+            dataType === "DATE" && !reservedDateNames.has(name.toLowerCase()),
+        )
+        .map(({ name }) => name);
+      let settings: { repository: string; config: PlanSettings } | undefined;
+      if (repository) {
+        const stored = await readSettingsRepository(repository, path, signal);
+        if (stored.contents === null) throw new GitHubError("config");
+        settings = {
+          repository: stored.repository,
+          config: parseSettings(stored.contents, project.id),
+        };
+      }
+      const dates = settings
+        ? (settings.config.dateFields ?? legacyDateNames)
+        : {
+            start: availableDateFields.includes(plannedDateNames.start)
+              ? plannedDateNames.start
+              : legacyDateNames.start,
+            finish: availableDateFields.includes(plannedDateNames.finish)
+              ? plannedDateNames.finish
+              : legacyDateNames.finish,
+          };
       const items = await collectPages(async (after) => {
         const data = await request<{
-          node?:
-            | (ProjectSetup & { url?: string; items: Page<IssueItem> })
-            | null;
-        }>(projectItems, { id: project.id, after }, signal);
+          node?: { items: Page<IssueItem> } | null;
+        }>(projectItems, { id: project.id, after, ...dates }, signal);
         if (!data.node?.items) throw new GitHubError("permissions");
-        projectInfo ??= data.node;
         return data.node.items;
       });
 
@@ -538,29 +647,20 @@ export function createGitHubStore(
           finish: item.finish?.date,
         });
       }
-      const path = settingsPath(project);
-      const repository = linkedRepository(projectInfo?.readme ?? "", path);
-      let settings: { repository: string; config: PlanSettings } | undefined;
-      if (repository) {
-        const stored = await readSettingsRepository(repository, path, signal);
-        if (stored.contents === null) throw new GitHubError("config");
-        settings = {
-          repository: stored.repository,
-          config: parseSettings(stored.contents, project.id),
-        };
-      }
       return {
         project,
         tasks,
-        projectUrl: projectInfo?.url,
-        canInitialize: projectInfo?.viewerCanUpdate ?? false,
+        projectUrl: snapshot.url,
+        canInitialize: snapshot.viewerCanUpdate,
+        availableDateFields,
         hasDrafts: items.some((item) => item.type === "DRAFT_ISSUE"),
         settings,
       };
     },
 
-    async previewSetup(project, repository, signal) {
-      return (await inspectSetup(project, repository, signal)).preview;
+    async previewSetup(project, repository, dateSelection, signal) {
+      return (await inspectSetup(project, repository, dateSelection, signal))
+        .preview;
     },
 
     async initializePlan(approved, signal) {
@@ -568,13 +668,15 @@ export function createGitHubStore(
       const { preview, storage, config } = await inspectSetup(
         project,
         repository,
+        approved.dateSelection,
         signal,
       );
       if (
         preview.repository !== repository ||
         preview.branch !== approved.branch ||
         preview.file.contents !== approved.file.contents ||
-        (preview.file.create && !approved.file.create) ||
+        (preview.file.previous !== approved.file.previous &&
+          preview.file.previous !== approved.file.contents) ||
         (preview.readmeLine && preview.readmeLine !== approved.readmeLine) ||
         preview.fields.some(
           (field) => !approved.fields.some(({ name }) => name === field.name),
@@ -583,7 +685,7 @@ export function createGitHubStore(
         throw new GitHubError("setupChanged");
       }
 
-      if (preview.file.create) {
+      if (preview.file.previous !== preview.file.contents) {
         await request(
           `mutation SavePlanSettings($input: CreateCommitOnBranchInput!) {
             createCommitOnBranch(input: $input) { commit { oid } }
@@ -641,7 +743,10 @@ export function createGitHubStore(
       const latest = await readProjectSetup(project, signal);
       const linked = linkedRepository(latest.readme, preview.path);
       if (
-        missingFields(latest.fields).length ||
+        missingFields(
+          latest.fields,
+          requiredFields(latest.fields, preview.dateFields),
+        ).length ||
         (linked && linked.toLowerCase() !== repository.toLowerCase()) ||
         (!linked && !preview.readmeLine)
       ) {

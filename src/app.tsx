@@ -1,7 +1,7 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
 import { createGitHubStore, GitHubError } from "./github";
 import { type Language, messages } from "./messages";
-import type { Plan, PlanStore, Project, SetupPreview } from "./plan";
+import type { Plan, PlanDates, PlanStore, Project, SetupPreview } from "./plan";
 import { PlanView } from "./plan-view";
 import { SetupView } from "./setup-view";
 import { clearToken, loadToken, saveToken } from "./token-storage";
@@ -179,12 +179,13 @@ export function App() {
     setSetupSaved(false);
   }
 
-  function previewSetup(repository: string) {
+  function previewSetup(repository: string, dates: PlanDates) {
     if (!connection || !plan) return;
     void run(async (signal) => {
       const result = await connection.store.previewSetup(
         plan.project,
         repository,
+        dates,
         signal,
       );
       if (!signal.aborted) setPreview(result);
@@ -194,9 +195,10 @@ export function App() {
   function saveSetup() {
     if (!connection || !plan || !preview) return;
     void run(async (signal) => {
-      const settings = await connection.store.initializePlan(preview, signal);
+      await connection.store.initializePlan(preview, signal);
+      const savedPlan = await connection.store.readPlan(plan.project, signal);
       if (signal.aborted) return;
-      setPlan({ ...plan, settings });
+      setPlan(savedPlan);
       resetSetup();
       setSetupSaved(true);
     });
@@ -266,6 +268,7 @@ export function App() {
           text={text}
           headingRef={title}
           preview={preview}
+          availableDateFields={plan.availableDateFields}
           feedback={alert}
           pending={pending}
           onPreview={previewSetup}

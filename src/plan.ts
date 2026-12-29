@@ -11,12 +11,25 @@ export type Task = {
   finish?: string;
 };
 
+export type PlanDates = { start: string; finish: string };
+
+export const plannedDateNames: PlanDates = {
+  start: "Planned Start",
+  finish: "Planned Finish",
+};
+
+export const legacyDateNames: PlanDates = {
+  start: "Start date",
+  finish: "Target date",
+};
+
 export type PlanSettings = {
   version: 1;
   projectId: string;
   calendar: { weekdays: number[]; holidays: string[]; workingDays: string[] };
   anchor: { direction: "from-start" | "from-finish"; date: string | null };
   defaultRepository: string;
+  dateFields?: PlanDates;
 };
 
 export type SetupField = {
@@ -30,10 +43,11 @@ export type SetupPreview = {
   repository: string;
   branch: string;
   path: string;
-  file: { contents: string; create: boolean };
+  file: { contents: string; previous: string | null };
   readmeLine: string | null;
   fields: readonly SetupField[];
-  reusedDates: string[];
+  dateSelection: PlanDates;
+  dateFields: PlanDates;
 };
 
 export type Plan = {
@@ -42,6 +56,7 @@ export type Plan = {
   projectUrl?: string;
   canInitialize: boolean;
   hasDrafts: boolean;
+  availableDateFields: string[];
   settings?: { repository: string; config: PlanSettings };
 };
 
@@ -51,6 +66,7 @@ export interface PlanStore {
   previewSetup(
     project: Project,
     repository: string,
+    dateSelection: PlanDates,
     signal?: AbortSignal,
   ): Promise<SetupPreview>;
   initializePlan(

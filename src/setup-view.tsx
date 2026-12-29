@@ -1,14 +1,20 @@
 import { type ReactNode, type RefObject, useState } from "react";
 import type { Messages } from "./messages";
-import type { SetupPreview } from "./plan";
+import {
+  legacyDateNames,
+  type PlanDates,
+  plannedDateNames,
+  type SetupPreview,
+} from "./plan";
 
 type Props = {
   text: Messages;
   headingRef: RefObject<HTMLHeadingElement | null>;
   preview: SetupPreview | null;
+  availableDateFields: string[];
   feedback: ReactNode;
   pending: boolean;
-  onPreview: (repository: string) => void;
+  onPreview: (repository: string, dates: PlanDates) => void;
   onSave: () => void;
   onEdit: () => void;
   onBack: () => void;
@@ -18,6 +24,7 @@ export function SetupView({
   text,
   headingRef,
   preview,
+  availableDateFields,
   feedback,
   pending,
   onPreview,
@@ -26,6 +33,14 @@ export function SetupView({
   onBack,
 }: Props) {
   const [repository, setRepository] = useState("");
+  const roles = ["start", "finish"] as const;
+  const [dateSelection, setDateSelection] = useState<PlanDates>(() => {
+    const initial = (role: keyof PlanDates) =>
+      [plannedDateNames[role], legacyDateNames[role]].find((name) =>
+        availableDateFields.includes(name),
+      ) ?? "";
+    return { start: initial("start"), finish: initial("finish") };
+  });
 
   return (
     <section className="setup-card">
@@ -46,12 +61,13 @@ export function SetupView({
           <p>
             <strong>{preview.project.title}</strong>
           </p>
-          {preview.reusedDates.length > 0 && (
-            <div>
-              <h3>{text.setupReuseDates}</h3>
-              <p>{preview.reusedDates.join(", ")}</p>
-            </div>
-          )}
+          <ul>
+            {roles.map((role) => (
+              <li key={role}>
+                {text[role]} · <code>{preview.dateFields[role]}</code>
+              </li>
+            ))}
+          </ul>
           {preview.fields.length > 0 && (
             <div>
               <h3>{text.setupNewFields}</h3>
@@ -67,7 +83,11 @@ export function SetupView({
           )}
           <div>
             <h3>
-              {preview.file.create ? text.setupFile : text.setupExistingFile}
+              {preview.file.previous === null
+                ? text.setupFile
+                : preview.file.previous === preview.file.contents
+                  ? text.setupExistingFile
+                  : text.setupUpdateFile}
             </h3>
             <p>
               <code>
@@ -104,7 +124,7 @@ export function SetupView({
           className="form"
           onSubmit={(event) => {
             event.preventDefault();
-            onPreview(repository.trim());
+            onPreview(repository.trim(), dateSelection);
           }}
         >
           <p className="secondary">{text.setupIntro}</p>
@@ -123,6 +143,33 @@ export function SetupView({
             />
             <small id="setup-permissions">{text.setupPermissions}</small>
           </div>
+          {roles.map((role) => (
+            <div className="field" key={role}>
+              <label htmlFor={`setup-${role}`}>{text[role]}</label>
+              <select
+                id={`setup-${role}`}
+                value={dateSelection[role]}
+                disabled={pending}
+                onChange={(event) =>
+                  setDateSelection({
+                    ...dateSelection,
+                    [role]: event.currentTarget.value,
+                  })
+                }
+              >
+                {!availableDateFields.includes(plannedDateNames[role]) && (
+                  <option value="">
+                    {text.setupCreateDate(plannedDateNames[role])}
+                  </option>
+                )}
+                {availableDateFields.map((name) => (
+                  <option value={name} key={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ))}
           <button type="submit" className="primary" disabled={pending}>
             {text.setupPreview}
           </button>
