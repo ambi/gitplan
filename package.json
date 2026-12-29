@@ -4,6 +4,8 @@
   "type": "module",
   "license": "MIT",
   "dependencies": {
+    "@tanstack/react-table": "8.21.3",
+    "@tanstack/react-virtual": "3.15.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
