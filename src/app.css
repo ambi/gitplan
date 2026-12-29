@@ -521,13 +521,16 @@ main {
 }
 
 .has-schedule {
-  --table-width: clamp(400px, 53vw, 690px);
+  --table-width: clamp(455px, 57vw, 790px);
 }
 .has-schedule .table-row {
-  grid-template-columns: minmax(44px, 0.5fr) minmax(100px, 2fr) repeat(
-      2,
-      minmax(78px, 1fr)
-    ) minmax(86px, 1fr);
+  grid-template-columns:
+    minmax(42px, 0.5fr) minmax(104px, 2.2fr)
+    repeat(2, minmax(78px, 1fr)) 3rem 3rem minmax(66px, 0.8fr);
+}
+.has-schedule .table-row > :is(td, th):nth-child(5),
+.has-schedule .table-row > :is(td, th):nth-child(6) {
+  justify-content: center;
 }
 .has-schedule .table-row > :last-child {
   overflow: hidden;
@@ -589,9 +592,56 @@ main {
 }
 @media (max-width: 680px) {
   .has-schedule {
-    --table-width: min(310px, 100%);
+    --table-width: 348px;
   }
   .has-schedule .table-row {
-    grid-template-columns: 34px minmax(60px, 1fr) 49px 49px 65px;
+    grid-template-columns: 32px minmax(60px, 1fr) 49px 49px 37px 37px 52px;
   }
+}
+.task-bar.critical-bar {
+  fill: #be3651;
+  stroke: #761f39;
+  stroke-width: 3px;
+}
+.critical-slack {
+  color: #98253e;
+  font-weight: 700;
+}
+.schedule-fixed {
+  color: #7546b3;
+  margin-inline-end: 0.2em;
+}
+.task-details-button {
+  border: 0;
+  padding: 0 3px;
+  background: transparent;
+  color: inherit;
+}
+.cancelled-task :is(.task-edit, .task-link) span {
+  text-decoration: line-through;
+}
+.detailed-task {
+  background: #e8f6ee;
+}
+.task-details dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.5rem 1rem;
+}
+.task-details dd {
+  margin: 0;
+}
+.issue-description {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 18rem;
+  overflow: auto;
+}
+.schedule-issues ul {
+  max-height: 18rem;
+  overflow: auto;
+}
+.schedule-issues label,
+.schedule-issues time {
+  margin-inline-start: 0.6em;
 }

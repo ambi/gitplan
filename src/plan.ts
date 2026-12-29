@@ -6,6 +6,9 @@ export type Dependency = {
   lag: number;
 };
 
+export type Assignee = { id: string; login: string };
+export type TaskStatus = "open" | "completed" | "cancelled";
+
 export type Task = {
   id: string;
   title: string;
@@ -20,6 +23,16 @@ export type Task = {
   mode?: "asap" | "alap" | "manual";
   dependencyDetails?: Dependency[];
   startNoEarlierThan?: string;
+  startNoLaterThan?: string;
+  finishNoEarlierThan?: string;
+  finishNoLaterThan?: string;
+  deadline?: string;
+  progress?: number;
+  actualFinish?: string;
+  closedDate?: string;
+  status?: TaskStatus;
+  assignees?: Assignee[];
+  description?: string;
   fixedStart?: string;
   fixedFinish?: string;
   dependencyText?: string;
@@ -90,6 +103,9 @@ export type ScheduleField =
   | "start"
   | "finish"
   | "duration"
+  | "deadline"
+  | "progress"
+  | "actualFinish"
   | "mode"
   | "dependencyText"
   | "constraintText";
@@ -126,6 +142,8 @@ export type TaskWrite =
   | { kind: "add"; project: string; issue: string }
   | { kind: "remove"; project: string; item: string }
   | { kind: "rename"; issue: string; title: string }
+  | { kind: "setAssignees"; issue: string; assignees: Assignee[] }
+  | { kind: "issueStatus"; issue: string; status: "open" | "completed" }
   | { kind: "link"; parent: string; issue: string }
   | { kind: "unlink"; parent: string; issue: string }
   | { kind: "orderRoot"; project: string; item: string; after?: string }
@@ -145,6 +163,11 @@ export interface PlanStore {
     task: Task,
     signal?: AbortSignal,
   ): Promise<IssueIdentity | undefined>;
+  findAssignees?(
+    repository: string,
+    logins: string[],
+    signal?: AbortSignal,
+  ): Promise<Assignee[]>;
   writeTask(
     change: TaskWrite,
     signal?: AbortSignal,

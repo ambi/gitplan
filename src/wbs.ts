@@ -9,6 +9,7 @@ import { taskMode } from "./schedule";
 import type { Step } from "./wbs-apply";
 
 export type Edit =
+  | { kind: "confirmFinishes"; dates: ReadonlyMap<string, string> }
   | {
       kind: "schedule";
       id: string;
@@ -47,6 +48,14 @@ export function editTasks(tasks: Task[], edit: Edit): Task[] {
       ? tasks.findIndex(({ id }) => id === edit.after)
       : tasks.length - 1;
     return [...tasks.slice(0, at + 1), edit.task, ...tasks.slice(at + 1)];
+  }
+  if (edit.kind === "confirmFinishes") {
+    return tasks.map((task) => {
+      const actualFinish = edit.dates.get(task.id);
+      return actualFinish && task.status === "completed" && !task.actualFinish
+        ? { ...task, actualFinish }
+        : task;
+    });
   }
   const task = tasks.find(({ id }) => id === edit.id);
   if (!task) return tasks;
@@ -208,6 +217,12 @@ function insertMissing(order: string[], source: string[]) {
   return result;
 }
 
+function describeProperty(task: Task, property: ScheduleProperty) {
+  return property === "assignees"
+    ? (task.assignees ?? []).map(({ login }) => `@${login}`).join(", ")
+    : String(task[property] ?? "");
+}
+
 function rebase(base: Task[], local: Task[], remote: Task[]) {
   const before = indexTasks(base);
   const ours = indexTasks(local);
@@ -323,8 +338,8 @@ function rebase(base: Task[], local: Task[], remote: Task[]) {
           property,
           id,
           title: edited.title,
-          local: String(edited[property] ?? ""),
-          remote: String(current[property] ?? ""),
+          local: describeProperty(edited, property),
+          remote: describeProperty(current, property),
         });
       }
       merged = withProperty(merged, edited, property);
@@ -409,8 +424,8 @@ function keepUnresolved(
         : [
             {
               ...conflict,
-              local: String(ours[property] ?? ""),
-              remote: String(theirs[property] ?? ""),
+              local: describeProperty(ours, property),
+              remote: describeProperty(theirs, property),
             },
           ];
     }

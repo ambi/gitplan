@@ -204,3 +204,60 @@ test("SYN-3: 応答が途切れても保存済みの日付を外部変更とみ�
     value: { date: desired.finish },
   });
 });
+
+test("TRK-2、SYN-3: 実績終了日を書いてから完了し、応答が途切れた完了を再送しない", () => {
+  const base = [task("a")];
+  const done: Task = {
+    ...base[0],
+    status: "completed",
+    actualFinish: "2027-01-12",
+  };
+  const fields = { actualFinish: { id: "actual" } };
+
+  const save = nextTaskWrite("project", base, [done], fields);
+  if (!save) throw new Error("Missing actual finish write");
+  expect(save.write).toMatchObject({
+    kind: "scheduleField",
+    key: "actualFinish",
+    value: { date: "2027-01-12" },
+  });
+  const saved = writtenTasks(base, save);
+  const close = nextTaskWrite("project", saved, [done], fields);
+  if (!close) throw new Error("Missing issue close");
+  expect(close.write).toEqual({
+    kind: "issueStatus",
+    issue: "a",
+    status: "completed",
+  });
+
+  const pending = {
+    ...changeDraft(newDraft(saved), [done]),
+    pendingWrite: close,
+  };
+  const remote = [{ ...done, closedDate: "2027-01-13" }];
+  const reconciled = refreshDraft(
+    reconcileWrittenDraft(pending, remote),
+    remote,
+  );
+  expect(reconciled.conflicts).toEqual([]);
+  expect(
+    nextTaskWrite("project", reconciled.base, reconciled.tasks, fields),
+  ).toBeUndefined();
+
+  const reopened = { ...done, status: undefined, actualFinish: undefined };
+  const reopen = nextTaskWrite("project", remote, [reopened], fields);
+  if (!reopen) throw new Error("Missing issue reopen");
+  expect(reopen.write).toEqual({
+    kind: "issueStatus",
+    issue: "a",
+    status: "open",
+  });
+  expect(
+    nextTaskWrite("project", writtenTasks(remote, reopen), [reopened], fields)
+      ?.write,
+  ).toMatchObject({
+    kind: "scheduleField",
+    key: "actualFinish",
+    value: undefined,
+  });
+});

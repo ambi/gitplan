@@ -1,5 +1,6 @@
 import { isDate } from "./dates";
 import {
+  type Assignee,
   type IssueIdentity,
   legacyDateNames,
   type Plan,
@@ -60,10 +61,18 @@ type IssueItem = {
   mode?: { name?: string } | null;
   dependencyText?: { text?: string } | null;
   constraintText?: { text?: string } | null;
+  deadline?: { date?: string } | null;
+  actualFinish?: { date?: string } | null;
+  progress?: { number?: number } | null;
   content?: {
     __typename: string;
     id: string;
     title: string;
+    bodyText?: string;
+    state?: string;
+    stateReason?: string | null;
+    closedAt?: string | null;
+    assignees?: { nodes: (Assignee | null)[] };
     number: number;
     repository: { nameWithOwner: string };
     parent: { id: string } | null;
@@ -102,7 +111,8 @@ const organizationProjects = `
 const projectItems = `
   query ProjectItems(
     $id: ID!, $after: String, $start: String!, $finish: String!, $duration: String!,
-    $mode: String!, $dependencyText: String!, $constraintText: String!
+    $mode: String!, $dependencyText: String!, $constraintText: String!,
+    $deadline: String!, $actualFinish: String!, $progress: String!
   ) {
     node(id: $id) {
       ... on ProjectV2 {
@@ -121,12 +131,20 @@ const projectItems = `
             mode: fieldValueByName(name: $mode) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
             dependencyText: fieldValueByName(name: $dependencyText) { ... on ProjectV2ItemFieldTextValue { text } }
             constraintText: fieldValueByName(name: $constraintText) { ... on ProjectV2ItemFieldTextValue { text } }
+            deadline: fieldValueByName(name: $deadline) { ... on ProjectV2ItemFieldDateValue { date } }
+            actualFinish: fieldValueByName(name: $actualFinish) { ... on ProjectV2ItemFieldDateValue { date } }
+            progress: fieldValueByName(name: $progress) { ... on ProjectV2ItemFieldNumberValue { number } }
             content {
               __typename
               ... on Issue {
                 id
                 number
                 title
+                bodyText
+                state
+                stateReason
+                closedAt
+                assignees(first: 10) { nodes { id login } }
                 repository { nameWithOwner }
                 parent { id }
                 blockedBy(first: 50) { nodes { id number repository { nameWithOwner } } }
@@ -482,6 +500,30 @@ function taskMutation(change: TaskWrite) {
         input: { projectId: change.project, itemId: change.item },
         selection: "deletedItemId",
       };
+    case "issueStatus": {
+      const reopen = change.status === "open";
+      return {
+        field: reopen ? "reopenIssue" : "closeIssue",
+        inputType: reopen ? "ReopenIssueInput" : "CloseIssueInput",
+        input: reopen
+          ? { issueId: change.issue }
+          : {
+              issueId: change.issue,
+              stateReason: "COMPLETED",
+            },
+        selection: "issue { id }",
+      };
+    }
+    case "setAssignees":
+      return {
+        field: "updateIssue",
+        inputType: "UpdateIssueInput",
+        input: {
+          id: change.issue,
+          assigneeIds: change.assignees.map(({ id }) => id),
+        },
+        selection: "issue { id }",
+      };
     case "rename":
       return {
         field: "updateIssue",
@@ -814,6 +856,9 @@ export function createGitHubStore(
         mode: "",
         dependencyText: "",
         constraintText: "",
+        progress: "",
+        deadline: "",
+        actualFinish: "",
       };
       const scheduleFields: NonNullable<Plan["scheduleFields"]> = {};
       if (settings) {
@@ -821,9 +866,17 @@ export function createGitHubStore(
           ["start", dates.start, dates.start, "DATE"],
           ["finish", dates.finish, dates.finish, "DATE"],
           ...(
-            ["dependencyText", "duration", "mode", "constraintText"] as const
+            [
+              "dependencyText",
+              "duration",
+              "progress",
+              "mode",
+              "constraintText",
+              "deadline",
+              "actualFinish",
+            ] as const
           ).map((key, index) => {
-            const field = taskFields[[0, 1, 3, 4][index]];
+            const field = taskFields[index];
             return [key, field.name, field.legacy, field.dataType] as const;
           }),
         ] as const;
@@ -869,6 +922,23 @@ export function createGitHubStore(
           number: issue.number,
           repository: issue.repository.nameWithOwner,
           parent: issue.parent?.id,
+          ...(issue.bodyText ? { description: issue.bodyText } : {}),
+          ...(issue.assignees?.nodes.some(Boolean)
+            ? {
+                assignees: issue.assignees.nodes
+                  .filter((entry): entry is Assignee => Boolean(entry))
+                  .sort((a, b) => a.id.localeCompare(b.id)),
+              }
+            : {}),
+          ...(issue.state === "CLOSED"
+            ? {
+                status:
+                  issue.stateReason === "NOT_PLANNED"
+                    ? "cancelled"
+                    : "completed",
+                closedDate: issue.closedAt?.slice(0, 10),
+              }
+            : {}),
           blockedBy: issue.blockedBy.nodes
             .flatMap((node) => (node ? [node.id] : []))
             .sort(),
@@ -876,6 +946,13 @@ export function createGitHubStore(
           finish: item.finish?.date,
         };
         if (settings) {
+          task.deadline = item.deadline?.date;
+          task.actualFinish = item.actualFinish?.date;
+          const progress = item.progress?.number;
+          task.progress =
+            typeof progress === "number" && progress >= 0 && progress <= 100
+              ? progress
+              : undefined;
           task.mode =
             mode === "asap" || mode === "alap" || mode === "manual"
               ? mode
@@ -1018,6 +1095,31 @@ export function createGitHubStore(
         if (!after || cursors.has(after)) throw new GitHubError("network");
         cursors.add(after);
       }
+    },
+
+    async findAssignees(repository, logins, signal) {
+      const [owner, name] = repository.split("/");
+      const matches: Assignee[] = [];
+      for (const login of logins) {
+        const data = await request<{
+          repository: {
+            assignableUsers: { nodes: (Assignee | null)[] };
+          } | null;
+        }>(
+          `query AssignableUsers($owner: String!, $name: String!, $login: String!) {
+            repository(owner: $owner, name: $name) {
+              assignableUsers(first: 20, query: $login) { nodes { id login } }
+            }
+          }`,
+          { owner, name, login },
+          signal,
+        );
+        const match = data.repository?.assignableUsers.nodes.find(
+          (user) => user?.login.toLowerCase() === login.toLowerCase(),
+        );
+        if (match) matches.push(match);
+      }
+      return matches;
     },
 
     async writeTask(change, signal) {
