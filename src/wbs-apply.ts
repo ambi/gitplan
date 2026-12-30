@@ -15,7 +15,7 @@ import {
 } from "./schedule-fields";
 import { descendants, type Draft, siblings } from "./wbs";
 
-type Change =
+export type Change =
   | {
       kind: "add" | "remove" | "title" | "parent" | "schedule";
       task: Task;

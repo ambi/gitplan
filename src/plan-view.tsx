@@ -55,6 +55,7 @@ import {
   TaskNameInput,
 } from "./task-table";
 import { copyTasks, editTasks, families } from "./wbs";
+import { ApplyDialog } from "./apply-dialog";
 import { WbsPanel } from "./wbs-panel";
 import { wbsMessages } from "./wbs-messages";
 import { dayWidths, localToday, type Scale, ticks, timeline } from "./timeline";
@@ -144,12 +145,24 @@ export function PlanView({
   const dragged = useRef<string | undefined>(undefined);
   const repository = plan.settings?.config.defaultRepository;
   const config = calendarPreview ?? plan.settings?.config;
-  const disabled =
+  const cannotReview =
     wbs.applying ||
     !wbs.editable ||
     wbs.draft.conflicts.length > 0 ||
-    wbs.reviewing ||
     calendarOpen;
+  const applyDialogOpen = wbs.reviewing || wbs.discard !== undefined;
+  const disabled = cannotReview || applyDialogOpen;
+  const applyDialogWasOpen = useRef(false);
+  useLayoutEffect(() => {
+    // The button that opened the dialog can disappear after applying or discarding.
+    if (
+      applyDialogWasOpen.current &&
+      !applyDialogOpen &&
+      (!document.activeElement || document.activeElement === document.body)
+    )
+      headingRef.current?.focus({ preventScroll: true });
+    applyDialogWasOpen.current = applyDialogOpen;
+  }, [applyDialogOpen, headingRef]);
   const findTask = (id?: string) =>
     id ? plan.tasks.get(wbs.issueIds.get(id) ?? id) : undefined;
   // Applying a new task replaces its ID, so row keys keep the original one.
@@ -1129,6 +1142,17 @@ export function PlanView({
       requestRemoval(selectedIds),
     ),
   ];
+  const applyStatus = () => {
+    const count = wbs.changes.length;
+    if (wbs.applying) return editText.remaining(count);
+    const pending = count ? editText.pending(count) : editText.noChanges;
+    if (wbs.draft.conflicts.length)
+      return `${editText.awaitingConflicts} · ${pending}`;
+    if (!count) return pending;
+    if (wbs.applyFailed) return `${editText.applyStopped} · ${pending}`;
+    if (wbs.waiting) return `${editText.awaitingAutomatic} · ${pending}`;
+    return pending;
+  };
   const tableHint = () => {
     if (tableNotice) return tableNotice;
     if (entry) return entry.id ? editText.renameHint : editText.addHint;
@@ -1173,7 +1197,7 @@ export function PlanView({
             ...(wbs.editable ? [...taskCommands, ...undoCommands] : []),
             {
               name: editText.review,
-              disabled: disabled || !wbs.changes.length || wbs.rateBlocked,
+              disabled: cannotReview || !wbs.changes.length,
               run: wbs.review,
             },
             {
@@ -1364,27 +1388,27 @@ export function PlanView({
             </label>
           )}
           {wbs.changes.length > 0 &&
-            (wbs.applyMode === "manual" || wbs.problem) && (
+            (wbs.applyMode === "manual" || wbs.problem || !wbs.waiting) && (
               <button
                 type="button"
                 onClick={wbs.review}
-                disabled={disabled || wbs.rateBlocked}
+                disabled={cannotReview}
               >
                 {wbs.problem ? editText.retry : editText.review}
               </button>
             )}
           {(wbs.editable || wbs.changes.length > 0 || wbs.applying) && (
             <p role="status" className="secondary">
-              {wbs.applying
-                ? editText.remaining(wbs.changes.length)
-                : wbs.changes.length
-                  ? editText.pending(wbs.changes.length)
-                  : editText.noChanges}
+              {applyStatus()}
             </p>
+          )}
+          {wbs.applying && !applyDialogOpen && wbs.changes.length > 0 && (
+            <p className="secondary">{editText.discardAfterApply}</p>
           )}
         </div>
       )}
       <WbsPanel wbs={wbs} language={language} />
+      {applyDialogOpen && <ApplyDialog wbs={wbs} language={language} />}
       {scheduleNotice && (
         <p role="status" className="notice">
           {scheduleNotice}

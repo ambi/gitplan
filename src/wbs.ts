@@ -227,6 +227,17 @@ export function newDraft(tasks: Task[]): Draft {
   };
 }
 
+// Successful writes are already part of the base, so they survive a partial apply.
+export function discardDraft(draft: Draft): Draft {
+  return {
+    ...newDraft(draft.base),
+    applyMode: draft.applyMode,
+    columnLayout: draft.columnLayout,
+    // This choice is about dates changed in GitHub, not about a local edit.
+    conflicts: draft.conflicts.filter(({ kind }) => kind === "automaticDates"),
+  };
+}
+
 export function changeDraft(draft: Draft, tasks: Task[]): Draft {
   if (tasks === draft.tasks) return draft;
   return {

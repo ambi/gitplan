@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { Task } from "./plan";
 import {
   changeDraft,
+  discardDraft,
   editTasks,
   newDraft,
   refreshDraft,
@@ -276,4 +277,61 @@ test("WBS-4、SYN-2: 複数のタスクと子を一度に外し、一度で元�
   expect(editTasks(tasks, { kind: "remove", ids: new Set(["gone"]) })).toBe(
     tasks,
   );
+});
+
+test("SYN-5: 破棄すると反映済みの変更と表示設定を残し、未反映の変更と履歴を消す", () => {
+  const original = [task("a"), task("b")];
+  const draft = {
+    ...changeDraft(
+      newDraft(original),
+      original.map((entry) => ({ ...entry, title: `${entry.id} edited` })),
+    ),
+    applyMode: "automatic" as const,
+    columnLayout: { order: ["task"], hidden: ["finish"] },
+    creations: { "draft-new": { repository: "octo/plan" } },
+  };
+  const step = nextTaskWrite("project", draft.base, draft.tasks);
+  if (!step) throw new Error("Expected title change");
+  const partly = { ...draft, base: writtenTasks(draft.base, step) };
+
+  const discarded = discardDraft(partly);
+
+  expect(discarded.tasks.map(({ title }) => title)).toEqual(["a edited", "b"]);
+  expect(changesBetween(discarded.base, discarded.tasks)).toEqual([]);
+  expect(undoDraft(discarded, false)).toBe(discarded);
+  expect(discarded.creations).toEqual({});
+  expect(discarded.applyMode).toBe("automatic");
+  expect(discarded.columnLayout).toEqual({
+    order: ["task"],
+    hidden: ["finish"],
+  });
+});
+
+test("SYN-1、SYN-5: 名前の競合は破棄し、GitHub で変えた自動タスクの日付の選択は残す", () => {
+  const original = [
+    task("a"),
+    { ...task("b"), mode: "asap" as const, start: "2027-01-06" },
+  ];
+  const renamed = changeDraft(newDraft(original), [
+    { ...original[0], title: "Local" },
+    original[1],
+  ]);
+  const conflicted = refreshDraft(renamed, [
+    { ...original[0], title: "Remote" },
+    { ...original[1], start: "2027-01-08" },
+  ]);
+  expect(conflicted.conflicts.map(({ kind }) => kind)).toEqual([
+    "title",
+    "automaticDates",
+  ]);
+
+  const discarded = discardDraft(conflicted);
+
+  expect(discarded.tasks.map(({ title, start }) => [title, start])).toEqual([
+    ["Remote", undefined],
+    ["b", "2027-01-08"],
+  ]);
+  expect(discarded.conflicts.map(({ kind, id }) => [kind, id])).toEqual([
+    ["automaticDates", "b"],
+  ]);
 });

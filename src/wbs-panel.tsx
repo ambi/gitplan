@@ -1,90 +1,47 @@
 import { GitHubError } from "./github";
 import { type Language, messages } from "./messages";
 import { scheduleMessages } from "./schedule-view";
-import { taskDependencies, taskMode } from "./schedule";
-import type { Task } from "./plan";
 import type { useWbs } from "./use-wbs";
-import { trackingMessages } from "./tracking-view";
 import { wbsMessages } from "./wbs-messages";
 
-export function WbsPanel({
-  wbs,
-  language,
-}: {
-  wbs: ReturnType<typeof useWbs>;
-  language: Language;
-}) {
-  const text = wbsMessages[language];
-  const general = messages[language];
-  const schedule = scheduleMessages[language];
-  const tracking = trackingMessages[language];
-  const problem = (error: NonNullable<typeof wbs.problem>) =>
-    error instanceof GitHubError ? general.errors[error.kind] : text[error];
-  const taskTitle = (id?: string) =>
-    id ? (wbs.plan.tasks.get(id)?.title ?? id) : text.root;
-  const describeSchedule = (task: Task, previous?: Task) =>
-    [
-      schedule[taskMode(task)],
-      task.status !== previous?.status ? tracking[task.status ?? "open"] : "",
-      task.actualFinish !== previous?.actualFinish
-        ? `${tracking.actualFinish} ${task.actualFinish ?? "—"}`
-        : "",
-      task.progress !== previous?.progress
-        ? `${tracking.progress} ${task.progress ?? 0}%`
-        : "",
-      JSON.stringify(task.assignees) !== JSON.stringify(previous?.assignees)
-        ? `${tracking.assignees} ${task.assignees?.map(({ login }) => `@${login}`).join(", ") || "—"}`
-        : "",
-      task.deadline !== previous?.deadline
-        ? `${schedule.deadline} ${task.deadline ?? "—"}`
-        : "",
-      [task.start, task.finish].filter(Boolean).join(" – "),
-      task.duration === undefined
-        ? ""
-        : `${schedule.duration} ${task.duration}`,
-      task.startNoEarlierThan
-        ? schedule.lowerBound(task.startNoEarlierThan)
-        : "",
-      ...Object.entries(schedule.constraints).flatMap(([key, label]) => {
-        if (key === "startNoEarlierThan") return [];
-        const property = key as keyof typeof schedule.constraints;
-        return task[property] !== previous?.[property]
-          ? [`${label} ${task[property] ?? "—"}`]
-          : [];
-      }),
-      task.fixedStart !== previous?.fixedStart
-        ? `${schedule.fixedStart} ${task.fixedStart ?? "—"}`
-        : "",
-      task.fixedFinish !== previous?.fixedFinish
-        ? `${schedule.fixedFinish} ${task.fixedFinish ?? "—"}`
-        : "",
-      taskDependencies(task)
-        .map(
-          ({ from, type, lag }) =>
-            `${taskTitle(from)} ${type}${lag > 0 ? "+" : ""}${lag || ""}`,
-        )
-        .join(", "),
-    ]
-      .filter(Boolean)
-      .join(" · ");
+type Props = { wbs: ReturnType<typeof useWbs>; language: Language };
 
+function problemText(
+  error: NonNullable<Props["wbs"]["problem"]>,
+  language: Language,
+) {
+  return error instanceof GitHubError
+    ? messages[language].errors[error.kind]
+    : wbsMessages[language][error];
+}
+
+export function ApplyProblem({ wbs, language }: Props) {
+  if (!wbs.problem) return null;
+  return (
+    <p className="notice error" role="alert">
+      {problemText(wbs.problem, language)}{" "}
+      {wbs.rateBlocked &&
+        messages[language].retryAfter(
+          new Intl.DateTimeFormat(language, {
+            dateStyle: "medium",
+            timeStyle: "medium",
+          }).format(wbs.rateUntil),
+        )}
+    </p>
+  );
+}
+
+export function WbsPanel({ wbs, language }: Props) {
+  const text = wbsMessages[language];
+  const schedule = scheduleMessages[language];
   return (
     <>
-      {wbs.problem && (
-        <p className="notice error" role="alert">
-          {problem(wbs.problem)}{" "}
-          {wbs.rateBlocked &&
-            general.retryAfter(
-              new Intl.DateTimeFormat(language, {
-                dateStyle: "medium",
-                timeStyle: "medium",
-              }).format(wbs.rateUntil),
-            )}
-        </p>
+      {!wbs.reviewing && !wbs.discard && (
+        <ApplyProblem wbs={wbs} language={language} />
       )}
       {wbs.syncProblem && (
         <p className="notice" role="status">
-          {text.sync} {problem(wbs.syncProblem)}
+          {text.sync} {problemText(wbs.syncProblem, language)}
         </p>
       )}
       {wbs.draft.conflicts.length > 0 && (
@@ -160,63 +117,15 @@ export function WbsPanel({
               </li>
             ))}
           </ul>
+          <button
+            type="button"
+            disabled={wbs.applying || !wbs.editable}
+            onClick={() => wbs.confirmDiscard(true)}
+          >
+            {text.discard}
+          </button>
         </section>
       )}
-      {wbs.reviewing &&
-        wbs.changes.length > 0 &&
-        wbs.draft.conflicts.length === 0 && (
-          <section className="wbs-panel" aria-labelledby="wbs-preview">
-            <h3 id="wbs-preview">{text.preview}</h3>
-            <ul>
-              {wbs.changes.map((change) => {
-                if (change.kind === "order") {
-                  return (
-                    <li key={`order:${change.parent?.id ?? ""}`}>
-                      {text.orderChange(
-                        change.parent?.title ?? text.root,
-                        change.tasks.map(({ title }) => title).join(" → "),
-                      )}
-                    </li>
-                  );
-                }
-                const { task, previous, kind } = change;
-                const message = {
-                  add: () =>
-                    text.addChange(
-                      task.title,
-                      task.repository,
-                      taskTitle(task.parent),
-                    ),
-                  remove: () => text.removeChange(task.title),
-                  title: () =>
-                    text.renameChange(previous?.title ?? "", task.title),
-                  parent: () =>
-                    text.parentChange(task.title, taskTitle(task.parent)),
-                  schedule: () =>
-                    `${task.title} · ${describeSchedule(task, previous)}`,
-                };
-                return <li key={`${kind}:${task.id}`}>{message[kind]()}</li>;
-              })}
-            </ul>
-            <div className="wbs-actions">
-              <button
-                type="button"
-                className="primary"
-                disabled={wbs.applying || wbs.rateBlocked}
-                onClick={() => void wbs.apply()}
-              >
-                {text.apply}
-              </button>
-              <button
-                type="button"
-                disabled={wbs.applying}
-                onClick={wbs.closeReview}
-              >
-                {text.cancel}
-              </button>
-            </div>
-          </section>
-        )}
     </>
   );
 }
