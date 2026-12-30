@@ -261,6 +261,9 @@ main {
   align-items: center;
   gap: 6px;
 }
+.chart-controls {
+  flex-wrap: wrap;
+}
 .segmented {
   background: #daeae2;
   padding: 4px;
@@ -311,6 +314,17 @@ main {
   border-bottom: 1px solid var(--line);
   font-size: 0.75rem;
   white-space: nowrap;
+}
+.column-settings {
+  margin-bottom: 12px;
+}
+.column-settings > div {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  max-width: 360px;
+  margin-block: 4px;
 }
 .table-header,
 .chart-header {
@@ -528,11 +542,11 @@ main {
     minmax(42px, 0.5fr) minmax(104px, 2.2fr)
     repeat(2, minmax(78px, 1fr)) 3rem 3rem minmax(66px, 0.8fr);
 }
-.has-schedule .table-row > :is(td, th):nth-child(5),
-.has-schedule .table-row > :is(td, th):nth-child(6) {
+.has-schedule .table-row > :is(td, th)[data-column="slack"],
+.has-schedule .table-row > :is(td, th)[data-column="progress"] {
   justify-content: center;
 }
-.has-schedule .table-row > :last-child {
+.has-schedule .table-row > [data-column="predecessor"] {
   overflow: hidden;
 }
 .predecessor-input {
@@ -644,4 +658,55 @@ main {
 .schedule-issues label,
 .schedule-issues time {
   margin-inline-start: 0.6em;
+}
+
+.table-pane[style] .table-row {
+  grid-template-columns: var(--active-columns);
+}
+
+.plan-print {
+  display: none;
+}
+@media print {
+  body:has(.plan-print) #root {
+    display: none;
+  }
+  .plan-print {
+    display: block;
+  }
+  .plan-print > svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    break-inside: avoid;
+    break-after: page;
+  }
+  .plan-print > svg:last-child {
+    break-after: auto;
+  }
+}
+
+.command-palette {
+  width: min(30rem, 90vw);
+  max-height: 70vh;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: inherit;
+}
+.command-palette::backdrop {
+  background: #16362a66;
+}
+.command-palette input,
+.command-palette li button {
+  width: 100%;
+}
+.command-palette ul {
+  list-style: none;
+  padding: 0;
+}
+.command-palette ul > li {
+  margin-block: 4px;
+}
+.command-palette li button {
+  text-align: start;
 }

@@ -781,7 +781,7 @@ export function createGitHubStore(
         input: {
           branch: {
             repositoryNameWithOwner: storage.repository,
-            refName: `refs/heads/${storage.branch}`,
+            branchName: storage.branch,
           },
           expectedHeadOid: storage.head,
           message: { headline },
@@ -821,7 +821,34 @@ export function createGitHubStore(
       });
     },
 
-    async readPlan(project, signal) {
+    async verifyIssueAccess(viewerId, ids, signal) {
+      const batches = Array.from(
+        { length: Math.ceil(ids.length / 100) },
+        (_, index) => ids.slice(index * 100, index * 100 + 100),
+      );
+      const allowed = await Promise.all(
+        batches.map(async (batch) => {
+          const { viewer, nodes } = await request<{
+            viewer: { id: string } | null;
+            nodes: ({ id: string } | null)[];
+          }>(
+            `query CachedIssueAccess($ids: [ID!]!) {
+              viewer { id }
+              nodes(ids: $ids) { ... on Issue { id } }
+            }`,
+            { ids: batch },
+            signal,
+          );
+          const visible = new Set(nodes.map((node) => node?.id));
+          return (
+            viewer?.id === viewerId && batch.every((id) => visible.has(id))
+          );
+        }),
+      );
+      return allowed.every(Boolean);
+    },
+
+    async readPlan(project, signal, onAccess) {
       const snapshot = await readProjectSetup(project, signal);
       const path = settingsPath(project);
       const repository = linkedRepository(snapshot.readme, path);
@@ -840,6 +867,8 @@ export function createGitHubStore(
           config: parseSettings(stored.contents, project.id),
         };
       }
+      if (snapshot.viewerId)
+        onAccess?.({ viewerId: snapshot.viewerId, settings });
       const dates = settings
         ? (settings.config.dateFields ?? legacyDateNames)
         : {

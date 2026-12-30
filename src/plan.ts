@@ -155,9 +155,23 @@ export type TaskWrite =
       before?: string;
     };
 
+export type PlanAccess = {
+  viewerId: string;
+  settings: Plan["settings"];
+};
+
 export interface PlanStore {
   listProjects(organization: string, signal?: AbortSignal): Promise<Project[]>;
-  readPlan(project: Project, signal?: AbortSignal): Promise<Plan>;
+  readPlan(
+    project: Project,
+    signal?: AbortSignal,
+    onAccess?: (access: PlanAccess) => void,
+  ): Promise<Plan>;
+  verifyIssueAccess(
+    viewerId: string,
+    ids: string[],
+    signal?: AbortSignal,
+  ): Promise<boolean>;
   createIssue(task: Task, signal?: AbortSignal): Promise<IssueIdentity>;
   findCreatedIssue(
     task: Task,
