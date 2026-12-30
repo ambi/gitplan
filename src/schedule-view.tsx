@@ -598,17 +598,20 @@ export function PredecessorInput({
   initial,
   label,
   disabled,
+  tabStop,
   onEdit,
 }: {
   initial: string;
   label: string;
   disabled: boolean;
+  tabStop: boolean;
   onEdit: (value: string) => boolean;
 }) {
   const [value, setValue] = useState(initial);
   return (
     <input
       className="predecessor-input"
+      tabIndex={tabStop ? 0 : -1}
       aria-label={label}
       disabled={disabled}
       value={value}

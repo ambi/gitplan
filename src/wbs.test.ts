@@ -92,7 +92,10 @@ test("SYN-1: 外部から追加されたタスクとローカルで変更した�
 
 test("WBS-4: Project から親子を外すとき、親子関係を変更しない", () => {
   const tasks = [task("a"), task("b", "a"), task("c")];
-  const desired = editTasks(tasks, { kind: "remove", id: "a" });
+  const desired = editTasks(tasks, {
+    kind: "remove",
+    ids: new Set(["a"]),
+  });
   const first = nextTaskWrite("project", tasks, desired);
   if (!first) throw new Error("Expected removal");
   expect(first.write).toEqual({
@@ -260,4 +263,17 @@ test("TRK-2、SYN-3: 実績終了日を書いてから完了し、応答が途�
     key: "actualFinish",
     value: undefined,
   });
+});
+
+test("WBS-4、SYN-2: 複数のタスクと子を一度に外し、一度で元に戻す", () => {
+  const tasks = [task("a"), task("b", "a"), task("c"), task("d")];
+  const draft = changeDraft(
+    newDraft(tasks),
+    editTasks(tasks, { kind: "remove", ids: new Set(["a", "c"]) }),
+  );
+  expect(draft.tasks.map(({ id }) => id)).toEqual(["d"]);
+  expect(undoDraft(draft, false).tasks).toEqual(tasks);
+  expect(editTasks(tasks, { kind: "remove", ids: new Set(["gone"]) })).toBe(
+    tasks,
+  );
 });
