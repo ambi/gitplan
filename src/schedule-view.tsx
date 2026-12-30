@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { dayNumber, isDate } from "./dates";
+import { settingsLocation } from "./github";
 import { japaneseHolidays, japaneseHolidayYears } from "./japanese-holidays";
 import type { Language } from "./messages";
 import type { Dependency, Plan, PlanSettings, Task } from "./plan";
@@ -9,12 +10,20 @@ import { workCalendar } from "./work-calendar";
 
 export const scheduleMessages = {
   ja: {
+    settings: "計画の設定",
+    settingsScope:
+      "計画全体の設定です。保存すると、この Project を GitPlan で開く全員に適用されます。",
     calendar: "稼働カレンダー",
     anchor: "計画の開始日",
     finishAnchor: "計画の終了日",
-    direction: "計算の基準",
+    direction: "計算の方向",
     fromStart: "開始日から計算",
+    fromStartEffect:
+      "計画の開始日を入力します。自動タスクを、開始日から順に配置します。",
     fromFinish: "終了日から逆算",
+    fromFinishEffect:
+      "計画の終了日を入力します。終了日に間に合う最も遅い開始日を求め、そこから自動タスクを配置します。",
+    emptyAnchor: "日付が空の場合、自動タスクの日程は計算しません。",
     asap: "できるだけ早く",
     alap: "できるだけ遅く",
     fixedDate: "日付の固定",
@@ -29,7 +38,7 @@ export const scheduleMessages = {
     },
     deadline: "期限",
     anchorRequired:
-      "自動タスクの日程を計算するには、稼働カレンダーで計画の基準日を設定してください。",
+      "自動タスクの日程を計算するには、「計画の設定」で計画の開始日か終了日を入力してください。",
     weekdays: "週の稼働曜日",
     days: ["月", "火", "水", "木", "金", "土", "日"],
     holidays: "祝日",
@@ -40,7 +49,16 @@ export const scheduleMessages = {
     year: "年",
     import: "日本の祝日を追加",
     preview: "日程をプレビュー",
-    saveCalendar: "カレンダーを GitHub に保存",
+    saveSection: "プレビューと保存",
+    saveTarget: "保存先",
+    saveContents:
+      "計算の方向と日付、稼働カレンダーを保存します。タスクの日付は保存しません。計算した日付が GitHub の値と異なるタスクは、未反映の変更として残ります。",
+    previewHint:
+      "保存する前に、下の表とガントチャートで日程をプレビューしてください。",
+    previewing:
+      "プレビュー中です。下の表とガントチャートで日程を確認してください。GitHub にはまだ保存していません。",
+    saveCalendar: "設定を GitHub に保存",
+    savingCalendar: "GitHub に保存中…",
     cancel: "キャンセル",
     invalidDates: "日付を確認してください。",
     predecessor: "先行",
@@ -73,12 +91,20 @@ export const scheduleMessages = {
     missingFields: "日程の編集に必要な Project フィールドがありません。",
   },
   en: {
+    settings: "Plan settings",
+    settingsScope:
+      "These settings cover the whole plan. Once saved, they apply to everyone who opens this project in GitPlan.",
     calendar: "Work calendar",
     anchor: "Plan start date",
     finishAnchor: "Plan finish date",
-    direction: "Schedule from",
-    fromStart: "Plan start",
-    fromFinish: "Plan finish",
+    direction: "Scheduling direction",
+    fromStart: "Forward from the start date",
+    fromStartEffect:
+      "Enter the plan start date. Automatic tasks are placed in order from that date.",
+    fromFinish: "Backward from the finish date",
+    fromFinishEffect:
+      "Enter the plan finish date. GitPlan finds the latest start that still meets it and places automatic tasks from there.",
+    emptyAnchor: "Without a date, automatic tasks are not scheduled.",
     asap: "As early as possible",
     alap: "As late as possible",
     fixedDate: "Fixed date",
@@ -93,7 +119,7 @@ export const scheduleMessages = {
     },
     deadline: "Deadline",
     anchorRequired:
-      "Set a plan start or finish date in the work calendar to calculate automatic tasks.",
+      "Enter a plan start or finish date in Plan settings to schedule automatic tasks.",
     weekdays: "Working weekdays",
     days: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
     holidays: "Public holidays",
@@ -103,7 +129,16 @@ export const scheduleMessages = {
     year: "Year",
     import: "Add Japanese holidays",
     preview: "Preview schedule",
-    saveCalendar: "Save calendar to GitHub",
+    saveSection: "Preview and save",
+    saveTarget: "Saves to",
+    saveContents:
+      "This saves the scheduling direction, its date, and the work calendar. It does not save task dates. Tasks whose calculated dates differ from GitHub stay as pending changes.",
+    previewHint:
+      "Before saving, preview the schedule in the table and Gantt chart below.",
+    previewing:
+      "Previewing. Check the schedule in the table and Gantt chart below. Nothing has been saved to GitHub yet.",
+    saveCalendar: "Save settings to GitHub",
+    savingCalendar: "Saving to GitHub…",
     cancel: "Cancel",
     invalidDates: "Check the dates you entered.",
     predecessor: "Predecessors",
@@ -148,14 +183,18 @@ function dateList(text: string) {
 export function CalendarEditor({
   plan,
   language,
+  id,
   disabled,
+  saving,
   onPreview,
   onSave,
   onClose,
 }: {
   plan: Plan;
   language: Language;
+  id: string;
   disabled: boolean;
+  saving: boolean;
   onPreview: (value?: CalendarPreview) => void;
   onSave: (value: CalendarPreview, original: Plan) => Promise<boolean>;
   onClose: () => void;
@@ -166,7 +205,14 @@ export function CalendarEditor({
   const [direction, setDirection] = useState<Anchor["direction"]>(
     initial?.anchor.direction ?? "from-start",
   );
-  const [anchor, setAnchor] = useState(initial?.anchor.date ?? "");
+  // A saved start date must not become the finish date when switching direction.
+  const [anchors, setAnchors] = useState({
+    "from-start": "",
+    "from-finish": "",
+    ...(initial && { [initial.anchor.direction]: initial.anchor.date ?? "" }),
+  });
+  const anchor = anchors[direction];
+  const file = settingsLocation(original);
   const [weekdays, setWeekdays] = useState(initial?.calendar.weekdays ?? []);
   const [holidays, setHolidays] = useState(
     initial?.calendar.holidays.join("\n") ?? "",
@@ -209,7 +255,9 @@ export function CalendarEditor({
 
   return (
     <form
+      id={id}
       className="wbs-panel schedule-editor"
+      aria-label={labels.settings}
       onSubmit={(event) => {
         event.preventDefault();
         const calendar = {
@@ -240,37 +288,54 @@ export function CalendarEditor({
         onPreview(value);
       }}
     >
+      <p className="settings-note">{labels.settingsScope}</p>
       <fieldset disabled={disabled}>
-        <legend>{labels.calendar}</legend>
-        <label>
-          {labels.direction}
-          <select
-            name="scheduleDirection"
-            value={direction}
-            onChange={(event) => {
-              setDirection(
-                event.currentTarget.value === "from-finish"
-                  ? "from-finish"
-                  : "from-start",
-              );
-              resetPreview();
-            }}
-          >
-            <option value="from-start">{labels.fromStart}</option>
-            <option value="from-finish">{labels.fromFinish}</option>
-          </select>
-        </label>
+        <legend>{labels.direction}</legend>
+        <div className="schedule-directions">
+          {(
+            [
+              ["from-start", labels.fromStart, labels.fromStartEffect],
+              ["from-finish", labels.fromFinish, labels.fromFinishEffect],
+            ] as const
+          ).map(([value, name, effect]) => (
+            <label key={value}>
+              <input
+                type="radio"
+                name="scheduleDirection"
+                value={value}
+                checked={direction === value}
+                onChange={() => {
+                  setDirection(value);
+                  resetPreview();
+                }}
+              />
+              <span>
+                {name}
+                <small>{effect}</small>
+              </span>
+            </label>
+          ))}
+        </div>
         <label>
           {direction === "from-start" ? labels.anchor : labels.finishAnchor}
           <input
             type="date"
             value={anchor}
             onChange={(event) => {
-              setAnchor(event.currentTarget.value);
+              setAnchors({
+                ...anchors,
+                [direction]: event.currentTarget.value,
+              });
               resetPreview();
             }}
           />
         </label>
+        {!anchor && (
+          <p className="secondary settings-note">{labels.emptyAnchor}</p>
+        )}
+      </fieldset>
+      <fieldset disabled={disabled}>
+        <legend>{labels.calendar}</legend>
         <fieldset className="weekdays">
           <legend>{labels.weekdays}</legend>
           {labels.days.map((day, index) => (
@@ -320,7 +385,7 @@ export function CalendarEditor({
             {labels.import}
           </button>
         </div>
-        <p className="secondary">{labels.datesHint}</p>
+        <p className="secondary settings-note">{labels.datesHint}</p>
         <div className="calendar-exceptions">
           {calendarDates.map(({ id, label, value, update }) => (
             <label key={id}>
@@ -338,27 +403,46 @@ export function CalendarEditor({
           ))}
         </div>
       </fieldset>
-      {invalid && <p role="alert">{labels.invalidDates}</p>}
-      <div className="wbs-actions">
-        <button type="submit" disabled={disabled}>
-          {labels.preview}
-        </button>
-        <button
-          type="button"
-          disabled={disabled || !preview}
-          onClick={() => {
-            if (preview)
-              void onSave(preview, original).then((saved) => {
-                if (saved) onClose();
-              });
-          }}
-        >
-          {labels.saveCalendar}
-        </button>
-        <button type="button" disabled={disabled} onClick={onClose}>
-          {labels.cancel}
-        </button>
-      </div>
+      <fieldset>
+        <legend>{labels.saveSection}</legend>
+        {file && (
+          <p className="settings-note">
+            {labels.saveTarget}{" "}
+            <a href={file.url} target="_blank" rel="noreferrer">
+              {file.repository}/{file.path}
+            </a>
+          </p>
+        )}
+        <p className="secondary settings-note">{labels.saveContents}</p>
+        {invalid && (
+          <p className="settings-note" role="alert">
+            {labels.invalidDates}
+          </p>
+        )}
+        <p className="settings-note" role="status">
+          {!saving && (preview ? labels.previewing : labels.previewHint)}
+        </p>
+        <div className="wbs-actions">
+          <button type="submit" disabled={disabled}>
+            {labels.preview}
+          </button>
+          <button
+            type="button"
+            disabled={disabled || !preview}
+            onClick={() => {
+              if (preview)
+                void onSave(preview, original).then((saved) => {
+                  if (saved) onClose();
+                });
+            }}
+          >
+            {saving ? labels.savingCalendar : labels.saveCalendar}
+          </button>
+          <button type="button" disabled={disabled} onClick={onClose}>
+            {labels.cancel}
+          </button>
+        </div>
+      </fieldset>
     </form>
   );
 }

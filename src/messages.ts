@@ -70,6 +70,9 @@ const ja = {
   setupUpdateFile: "更新する設定ファイル",
   setupReadme: "Project README への追記",
   setupShared: (repository: string) => `共有設定 · ${repository}`,
+  setupSharedScope:
+    "この Project を GitPlan で開くと、全員に同じ設定が適用されます。計画全体の計算の方向と基準日、稼働カレンダー、予定日に使うフィールド、タスクを作るリポジトリが含まれます。表示列と反映方式は含まれず、利用者ごとに保存されます。",
+  setupSharedFile: "GitHub で設定ファイルを開く",
   setupSuccess: "計画の初期設定を保存しました。",
   draftHelp:
     "Project に下書きがあります。GitHub の項目メニューで「Convert to issue」を選び、リポジトリを指定すると計画に表示できます。",
@@ -186,6 +189,9 @@ const en: typeof ja = {
   setupUpdateFile: "Settings file to update",
   setupReadme: "Line to add to the project README",
   setupShared: (repository: string) => `Shared settings · ${repository}`,
+  setupSharedScope:
+    "These settings apply to everyone who opens this project in GitPlan. They cover the plan’s scheduling direction and start or finish date, the work calendar, the fields used for planned dates, and the repository for new tasks. Table columns and how changes are applied are saved separately for each person.",
+  setupSharedFile: "Open the settings file on GitHub",
   setupSuccess: "Plan setup was saved.",
   draftHelp:
     "This project has draft items. On GitHub, choose Convert to issue from the item menu and select a repository to include the item in the plan.",

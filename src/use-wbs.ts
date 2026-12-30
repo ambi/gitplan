@@ -179,6 +179,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [applyFailed, setApplyFailed] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
   const [rejectedCycle, setRejectedCycle] = useState<string[]>();
   const [rateUntil, setRateUntil] = useState(0);
   const [clock, setClock] = useState(Date.now);
@@ -468,6 +469,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
       return false;
     writing.current = true;
     setApplying(true);
+    setSavingSettings(true);
     setProblem(undefined);
     try {
       await refresh.current;
@@ -490,7 +492,10 @@ export function useWbs(opened: Plan, store: PlanStore) {
       return false;
     } finally {
       writing.current = false;
-      if (!signal.aborted) setApplying(false);
+      if (!signal.aborted) {
+        setApplying(false);
+        setSavingSettings(false);
+      }
     }
   }
 
@@ -720,6 +725,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
     issueIds,
     editable,
     applying,
+    savingSettings,
     changes,
     problem,
     syncProblem,

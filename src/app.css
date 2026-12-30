@@ -70,8 +70,11 @@ button:where(:hover:not(:disabled)) {
 button:disabled,
 select:disabled,
 input:disabled {
-  cursor: wait;
+  cursor: default;
   opacity: 0.65;
+}
+[data-busy] :disabled {
+  cursor: wait;
 }
 :focus-visible {
   outline: 2px solid var(--accent);
@@ -333,6 +336,15 @@ main {
 .plan-heading {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.shared-settings {
+  max-inline-size: 45rem;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.shared-settings summary {
+  cursor: pointer;
 }
 .plan-heading .secondary {
   margin-top: 4px;
@@ -716,6 +728,37 @@ main {
   gap: 6px;
   align-items: center;
 }
+.schedule-editor {
+  margin-block-start: 0.75rem;
+}
+.schedule-editor > fieldset {
+  margin-block-start: 16px;
+}
+.schedule-editor > fieldset > legend {
+  padding: 0;
+  font-weight: 650;
+}
+.settings-note {
+  max-inline-size: 60rem;
+  margin-block: 6px;
+  overflow-wrap: anywhere;
+}
+.schedule-directions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 12px;
+  max-inline-size: 60rem;
+  margin-block: 6px 10px;
+}
+.schedule-directions label {
+  align-items: start;
+}
+.schedule-directions input {
+  margin-block-start: 5px;
+}
+.schedule-directions small {
+  display: block;
+}
 .schedule-editor .weekdays {
   margin-block: 12px;
 }
@@ -874,9 +917,6 @@ main {
 }
 .task-menu > :focus-visible {
   outline-offset: -2px;
-}
-.task-menu > :disabled {
-  cursor: default;
 }
 .task-details dl {
   display: grid;
