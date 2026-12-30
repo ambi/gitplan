@@ -131,11 +131,18 @@ const fixture = `
     if (token.endsWith("limited")) return Response.json({ errors: [{ type: "RATE_LIMITED" }] });
     if (token.endsWith("offline")) throw new TypeError("Offline");
     if (query.includes("Projects(")) {
-      const owner = variables.login ? "organization" : "viewer";
-      return Response.json({ data: { [owner]: { projectsV2: {
-        nodes: [project], pageInfo: { hasNextPage: false, endCursor: null },
-      } } } });
+      const viewerId = scenario.has("otherViewer") ? "other-account" : "test-account";
+      const otherProject = { id: "other-project", title: "Another plan", number: 8 };
+      const nodes = scenario.has("emptyList") ? []
+        : scenario.has("lostProject") ? [otherProject]
+        : scenario.has("twoProjects") ? [project, otherProject] : [project];
+      const projectsV2 = { nodes, pageInfo: endPage };
+      window.projectOwner = variables.login || "";
+      return response(variables.login
+        ? { viewer: { id: viewerId }, organization: { id: "org-" + variables.login, projectsV2 } }
+        : { viewer: { id: viewerId, projectsV2 } });
     }
+    if (query.includes("ProjectItems(") && scenario.has("slowPlan")) await freshItems.promise;
     if (wbsScenario) {
       if (query.includes("ProjectSetup(")) return response({
         viewer: { id: "test-account" },
@@ -156,7 +163,6 @@ const fixture = `
         });
       }
       if (query.includes("ProjectItems(")) {
-        if (scenario.has("slowPlan")) await freshItems.promise;
         const from = Number(variables.after || 0);
         const to = Math.min(from + 100, membership.length);
         return response({ node: { items: {
@@ -476,7 +482,11 @@ test("選択した保存先だけにトークンが残り、画面から削除�
     await load(view, new URL("/mock", url));
     await connect(view, "fixture-session");
     await expect
-      .poll(() => view.evaluate('document.querySelector("#project")?.value'))
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("input[name=project]:checked")?.value',
+        ),
+      )
       .toBe("project");
     expect(
       await view.evaluate(
@@ -484,19 +494,27 @@ test("選択した保存先だけにトークンが残り、画面から削除�
       ),
     ).toEqual(["fixture-session", 0]);
     await view.evaluate(
-      'document.querySelector(".plan-heading .back, .setup-card .back").click()',
+      'document.querySelector(".connection-menu summary").click()',
     );
+    await clickButton(view, "Disconnect from GitHub");
+    expect(
+      await view.evaluate("[sessionStorage.length, localStorage.length]"),
+    ).toEqual([0, 0]);
     await connect(view, "fixture-local", true);
     await expect
       .poll(() => view.evaluate('localStorage.getItem("gitplan.github-token")'))
       .toBe("fixture-local");
     expect(await view.evaluate("sessionStorage.length")).toBe(0);
     await load(view, new URL("/mock", url));
-    await view.evaluate(
-      'document.querySelector("button[value=saved]").click()',
-    );
+    // 保存済みの旧形式には接続情報のキーがない。
+    await view.evaluate('localStorage.removeItem("gitplan.project-resume")');
+    await clickButton(view, "Resume saved connection");
     await expect
-      .poll(() => view.evaluate('document.querySelector("#project")?.value'))
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("input[name=project]:checked")?.value',
+        ),
+      )
       .toBe("project");
     expect(await view.evaluate("window.requests")).toEqual([
       {
@@ -506,11 +524,255 @@ test("選択した保存先だけにトークンが残り、画面から削除�
       },
     ]);
     await view.evaluate(
-      'document.querySelector(".header-actions button").click()',
+      'document.querySelector(".connection-menu summary").click()',
     );
+    await clickButton(view, "Disconnect from GitHub");
     expect(
       await view.evaluate("[sessionStorage.length, localStorage.length]"),
     ).toEqual([0, 0]);
+  });
+}, 15_000);
+
+test("PLN-1: 前回の Project は保存済みの接続で再開し、取得先やアカウントを照合する", async () => {
+  await withApp(async (view, url) => {
+    for (const owner of ["", "example-org"]) {
+      await load(view, new URL("/mock", url));
+      await setInput(view, "#organization", owner);
+      await connect(view, "fixture-token", true);
+      await clickButton(view, "Open project");
+      await expect
+        .poll(() =>
+          view.evaluate('document.querySelector("#plan-title")?.textContent'),
+        )
+        .toBe("Release plan");
+
+      await load(view, new URL("/mock?slowPlan", url));
+      expect(await view.evaluate("window.requests")).toEqual([]);
+      await clickButton(view, "Resume saved connection");
+      await expect
+        .poll(() =>
+          view.evaluate(
+            'document.querySelector(".setup-card h2")?.textContent',
+          ),
+        )
+        .toBe("Loading project…");
+      expect(
+        await view.evaluate('document.querySelector(".project-list")'),
+      ).toBeNull();
+      await view.evaluate("window.releaseProjectItems()");
+      await expect
+        .poll(() =>
+          view.evaluate('document.querySelector("#plan-title")?.textContent'),
+        )
+        .toBe("Release plan");
+      expect(await view.evaluate("window.projectOwner")).toBe(owner);
+    }
+
+    for (const [scenario, candidate] of [
+      ["otherViewer", "Release plan"],
+      ["lostProject", "Another plan"],
+    ]) {
+      await load(view, new URL(`/mock?${scenario}`, url));
+      await clickButton(view, "Resume saved connection");
+      await expect
+        .poll(() =>
+          view.evaluate('document.querySelector(".project-list")?.textContent'),
+        )
+        .toContain(candidate);
+      expect(
+        await view.evaluate('document.querySelector("#plan-title")'),
+      ).toBeNull();
+      expect(await view.evaluate("window.requests.length")).toBe(1);
+    }
+
+    await load(view, new URL("/mock", url));
+    await view.evaluate(
+      'localStorage.setItem("gitplan.github-token", "fixture-invalid")',
+    );
+    await clickButton(view, "Resume saved connection");
+    await expect
+      .poll(() =>
+        view.evaluate('document.querySelector("[role=alert]")?.textContent'),
+      )
+      .toContain("invalid or expired");
+    await connect(view, "fixture-replacement");
+    await expect
+      .poll(() =>
+        view.evaluate('document.querySelector(".project-list")?.textContent'),
+      )
+      .toContain("Release plan");
+  });
+}, 15_000);
+
+test("PLN-1、UX-3: 狭い画面でも一覧からキーボードで選び、ヘッダーから切り替える", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?twoProjects", url));
+    await view.cdp("Emulation.setDeviceMetricsOverride", {
+      width: 320,
+      height: 760,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await connect(view, "fixture-token");
+    await expect
+      .poll(() =>
+        view.evaluate('document.querySelector(".project-list")?.textContent'),
+      )
+      .toContain("Another plan#8");
+    expect(
+      await view.evaluate(
+        'document.querySelector(".project-list").textContent',
+      ),
+    ).toContain("Release plan#7");
+    await view.evaluate(
+      'document.querySelector("input[name=project]:checked").focus()',
+    );
+    for (const [key, code, windowsVirtualKeyCode] of [
+      ["ArrowDown", "ArrowDown", 40],
+      ["Tab", "Tab", 9],
+      [" ", "Space", 32],
+    ] as const) {
+      await view.cdp("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        key,
+        code,
+        windowsVirtualKeyCode,
+      });
+      await view.cdp("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key,
+        code,
+        windowsVirtualKeyCode,
+      });
+      if (key === "ArrowDown") {
+        expect(
+          await view.evaluate(
+            'document.querySelector("input[name=project]:checked")?.value',
+          ),
+        ).toBe("other-project");
+      }
+      if (key === "Tab") {
+        expect(await view.evaluate("document.activeElement.textContent")).toBe(
+          "Open project",
+        );
+      }
+    }
+    await expect
+      .poll(() =>
+        view.evaluate('document.querySelector("#plan-title")?.textContent'),
+      )
+      .toBe("Another plan");
+
+    for (const [language, name] of [
+      ["ja", "Project 一覧"],
+      ["en", "Projects"],
+    ]) {
+      await view.evaluate(`(() => {
+        const select = document.querySelector(".language");
+        select.value = ${JSON.stringify(language)};
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      expect(
+        await view.evaluate(`(() => {
+        const header = document.querySelector(".app-header");
+        const select = header.querySelector("select");
+        const style = getComputedStyle(select);
+        return [header.scrollWidth <= innerWidth, style.appearance, style.paddingInlineEnd];
+      })()`),
+      ).toEqual([true, "none", "32px"]);
+      await clickButton(view, name);
+      await expect
+        .poll(() =>
+          view.evaluate('document.querySelector(".project-list") !== null'),
+        )
+        .toBe(true);
+      if (language === "ja") await clickButton(view, "Project を開く");
+    }
+
+    await load(view, new URL("/mock?emptyList", url));
+    await connect(view, "fixture-token");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"))
+      .toContain("No projects available.");
+    expect(
+      await view.evaluate('document.querySelector("[role=alert]")'),
+    ).toBeNull();
+  });
+}, 15_000);
+
+test("UX-3: ヘッダーのパレットを閉じ、開く直前のフォーカスに戻る", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock", url));
+    await connect(view, "fixture-token");
+    await clickButton(view, "Open project");
+    const trigger = '.app-header button[aria-label="Command palette"]';
+    const isOpen = () =>
+      view.evaluate(
+        'Boolean(document.querySelector(".command-palette[open]"))',
+      );
+
+    for (const dismiss of ["button", "backdrop", "escape"]) {
+      await expect
+        .poll(() =>
+          view.evaluate(`Boolean(document.querySelector('${trigger}'))`),
+        )
+        .toBe(true);
+      await view.evaluate(`document.querySelector('${trigger}').focus()`);
+      if (dismiss === "escape") {
+        await view.cdp("Input.dispatchKeyEvent", {
+          type: "keyDown",
+          key: "k",
+          code: "KeyK",
+          windowsVirtualKeyCode: 75,
+          modifiers: 2,
+        });
+        await view.cdp("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "k",
+          code: "KeyK",
+          windowsVirtualKeyCode: 75,
+          modifiers: 2,
+        });
+      } else {
+        await view.evaluate(`document.querySelector('${trigger}').click()`);
+      }
+      await expect.poll(isOpen).toBe(true);
+      if (dismiss === "button") {
+        await clickButton(view, "Close");
+      } else if (dismiss === "backdrop") {
+        await view.cdp("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: 5,
+          y: 5,
+          button: "left",
+          clickCount: 1,
+        });
+        await view.cdp("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: 5,
+          y: 5,
+          button: "left",
+          clickCount: 1,
+        });
+      } else {
+        await view.cdp("Input.dispatchKeyEvent", {
+          type: "keyDown",
+          key: "Escape",
+          code: "Escape",
+          windowsVirtualKeyCode: 27,
+        });
+        await view.cdp("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "Escape",
+          code: "Escape",
+          windowsVirtualKeyCode: 27,
+        });
+      }
+      await expect.poll(isOpen).toBe(false);
+      expect(
+        await view.evaluate(`document.activeElement.matches('${trigger}')`),
+      ).toBe(true);
+    }
   });
 }, 15_000);
 
@@ -519,7 +781,11 @@ test("101 件の issue を読み込み、WBS、日付のバー、依存、今日
     await load(view, new URL("/mock", url));
     await connect(view, "fixture-token");
     await expect
-      .poll(() => view.evaluate('document.querySelector("#project")?.value'))
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("input[name=project]:checked")?.value',
+        ),
+      )
       .toBe("project");
     await view.evaluate('document.querySelector("button.primary").click()');
     await expect
@@ -587,7 +853,11 @@ test("1,000 行でスクロールと表示単位の変更を 100 ミリ秒以内
     await load(view, new URL("/mock?large", url));
     await connect(view, "fixture-token");
     await expect
-      .poll(() => view.evaluate('document.querySelector("#project")?.value'))
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("input[name=project]:checked")?.value',
+        ),
+      )
       .toBe("project");
     await view.evaluate('document.querySelector("button.primary").click()');
     await expect
@@ -724,7 +994,10 @@ test("PLN-2: 了承後に設定を保存し、応答が失われたあとも重�
     ];
     expect(await view.evaluate("window.setupWrites")).toEqual(writes);
 
-    await click("Remove token and disconnect");
+    await view.evaluate(
+      'document.querySelector(".connection-menu summary").click()',
+    );
+    await clickButton(view, "Disconnect from GitHub");
     await openPlan("reader");
     expect(
       await view.evaluate(
@@ -1117,7 +1390,7 @@ test("UX-5: 閲覧権限を確認したキャッシュを先に表示し、最�
     })`);
     expect(previousDraft).toEqual({ applyMode: "manual" });
 
-    await load(view, new URL(fixtureUrl + "&slowPlan&changedTitle", url));
+    await load(view, new URL(`${fixtureUrl}&slowPlan&changedTitle`, url));
     await connect(view, "fixture-wbs");
     await clickButton(view, "Open project");
     await expect
@@ -1149,7 +1422,7 @@ test("UX-5: 閲覧権限を確認したキャッシュを先に表示し、最�
       "Updated on GitHub",
     );
 
-    await load(view, new URL(fixtureUrl + "&slowPlan&revokedIssue", url));
+    await load(view, new URL(`${fixtureUrl}&slowPlan&revokedIssue`, url));
     await connect(view, "fixture-wbs");
     await clickButton(view, "Open project");
     await expect

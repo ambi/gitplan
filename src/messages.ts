@@ -3,12 +3,14 @@ const ja = {
   connectTitle: "GitHub に接続",
   connectIntro: "GitHub Project を開き、タスクと日程を確認できます。",
   github: "GitHub",
-  token: "個人アクセストークン",
+  token: "アクセストークン (PAT)",
   tokenPlaceholder: "GitHub のトークンを貼り付け",
-  remember: "このブラウザにトークンを保存する",
-  session: "保存を選ばない場合、タブを閉じると消えます。",
-  organization: "組織名（任意）",
-  organizationHint: "組織の Project を開くときに入力します。",
+  remember: "タブを閉じても接続情報を保存する",
+  session:
+    "保存すると、次回はトークンや組織名の入力と Project の選択を省けます。チェックしない場合、接続情報はタブを閉じると消えます。",
+  organization: "組織のログイン名",
+  organizationHint:
+    "組織の Project を開く場合は、github.com/ に続く組織のログイン名を入力します。個人の Project を開く場合は空欄にします。",
   permissionsTitle: "トークンを作成する",
   classic:
     "個人の Project には classic を使い、repo と read:project を選びます。",
@@ -18,13 +20,18 @@ const ja = {
   openGitHub: "GitHub で作成手順を開く",
   connect: "接続",
   connecting: "接続中…",
-  useSaved: "保存済みのトークンで接続",
-  clear: "トークンを削除して切断",
-  cleared: "このブラウザに保存したトークンを削除しました。",
+  useSaved: "保存済みの接続で再開",
+  resumeHint:
+    "保存済みのトークンで接続します。前回の Project が開ける場合は、そのまま計画に進みます。",
+  connectionMenu: "接続",
+  clear: "GitHub との接続を終了",
+  clearHint:
+    "GitPlan がこのタブとブラウザに保存したトークンと再開情報を消し、接続画面に戻ります。GitHub 側では同じトークンを使い続けられます。",
+  cleared:
+    "GitHub との接続を終了し、GitPlan のトークンと再開情報を削除しました。",
   storage:
-    "トークンを保存できませんでした。ブラウザのサイトデータの設定を確認してください。",
+    "接続情報の保存先にアクセスできませんでした。ブラウザのサイトデータの設定を確認してください。",
   projectsTitle: "Project を選択",
-  projectsIntro: "表示する GitHub Project を選んでください。",
   emptyProjects:
     "開ける Project がありません。GitHub で Project があることと、トークンの権限を確認してください。",
   personal: "個人の Project",
@@ -32,6 +39,8 @@ const ja = {
   opening: "Project を読み込み中…",
   cachedPlan: "前回の計画を表示しています。最新の計画を読み込んでいます。",
   back: "Project 一覧",
+  commandPalette: "コマンドパレット",
+  closePalette: "閉じる",
   calendar: "ガントチャート",
   view: "表示単位",
   day: "日",
@@ -109,12 +118,14 @@ const en: typeof ja = {
   connectTitle: "Connect to GitHub",
   connectIntro: "Open a GitHub Project to see your tasks and schedule.",
   github: "GitHub",
-  token: "Personal access token",
+  token: "Access token (PAT)",
   tokenPlaceholder: "Paste your GitHub token",
-  remember: "Remember this token in this browser",
-  session: "By default, the token is removed when you close this tab.",
-  organization: "Organization name (optional)",
-  organizationHint: "Enter the organization name to open one of its projects.",
+  remember: "Keep connection details after closing this tab",
+  session:
+    "Save to reopen your last project without re-entering the token or organization. If unchecked, connection details are forgotten when you close this tab.",
+  organization: "Organization login",
+  organizationHint:
+    "For an organization project, enter the organization’s login after github.com/. Leave this blank for personal projects.",
   permissionsTitle: "Create a token",
   classic:
     "For personal projects, use a classic token with the repo and read:project scopes.",
@@ -124,13 +135,18 @@ const en: typeof ja = {
   openGitHub: "Open token setup instructions on GitHub",
   connect: "Connect",
   connecting: "Connecting…",
-  useSaved: "Connect with saved token",
-  clear: "Remove token and disconnect",
-  cleared: "The token stored in this browser was removed.",
+  useSaved: "Resume saved connection",
+  resumeHint:
+    "Connect with the saved token and go straight to your last project if it’s still available.",
+  connectionMenu: "Connection",
+  clear: "Disconnect from GitHub",
+  clearHint:
+    "GitPlan clears the token and connection details it saved in this tab and browser, then returns to the connection screen. The token still works on GitHub.",
+  cleared:
+    "Disconnected from GitHub and removed the token and connection details saved by GitPlan.",
   storage:
-    "The token could not be saved. Check your browser’s site data settings.",
+    "GitPlan couldn’t access the saved connection. Check your browser’s site data settings.",
   projectsTitle: "Select a project",
-  projectsIntro: "Choose the GitHub Project you want to view.",
   emptyProjects:
     "No projects available. Check that the project exists on GitHub and that your token has access.",
   personal: "Personal projects",
@@ -138,6 +154,8 @@ const en: typeof ja = {
   opening: "Loading project…",
   cachedPlan: "Showing the previous plan while loading the latest version.",
   back: "Projects",
+  commandPalette: "Command palette",
+  closePalette: "Close",
   calendar: "Gantt chart",
   view: "Time scale",
   day: "Day",

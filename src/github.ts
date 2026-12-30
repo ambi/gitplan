@@ -98,13 +98,14 @@ const projectFields = `
 
 const personalProjects = `
   query PersonalProjects($after: String) {
-    viewer { ${projectFields} }
+    viewer { id ${projectFields} }
   }
 `;
 
 const organizationProjects = `
   query OrganizationProjects($login: String!, $after: String) {
-    organization(login: $login) { ${projectFields} }
+    viewer { id }
+    organization(login: $login) { id ${projectFields} }
   }
 `;
 
@@ -805,20 +806,34 @@ export function createGitHubStore(
   }
 
   return {
-    listProjects(organization, signal) {
-      return collectPages(async (after) => {
+    async listProjects(organization, signal) {
+      type Owner = { id: string; projectsV2: Page<Project> };
+      let identity: { viewerId: string; ownerId: string } | undefined;
+      const projects = await collectPages(async (after) => {
         const data = await request<{
-          viewer?: { projectsV2: Page<Project> };
-          organization?: { projectsV2: Page<Project> } | null;
+          viewer?: { id: string; projectsV2?: Page<Project> };
+          organization?: Owner | null;
         }>(
           organization ? organizationProjects : personalProjects,
           organization ? { login: organization, after } : { after },
           signal,
         );
         const owner = organization ? data.organization : data.viewer;
-        if (!owner) throw new GitHubError("permissions");
+        const viewerId = data.viewer?.id;
+        if (
+          !viewerId ||
+          !owner?.id ||
+          !owner.projectsV2 ||
+          (identity &&
+            (identity.viewerId !== viewerId || identity.ownerId !== owner.id))
+        ) {
+          throw new GitHubError("permissions");
+        }
+        identity = { viewerId, ownerId: owner.id };
         return owner.projectsV2;
       });
+      if (!identity) throw new GitHubError("permissions");
+      return { ...identity, projects };
     },
 
     async verifyIssueAccess(viewerId, ids, signal) {

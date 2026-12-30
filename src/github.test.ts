@@ -79,6 +79,7 @@ test("PLN-1: 個人と組織の Project 一覧を読み込む", async () => {
     const { query, variables } = JSON.parse(String(init?.body));
     const owner = variables.login ? "organization" : "viewer";
     expect(query).toContain(owner);
+    expect(query).toMatch(/viewer\s*\{\s*id\b/);
     const projectsV2 = {
       nodes: variables.after ? [{ ...project, id: "P2" }] : [project],
       pageInfo: {
@@ -87,11 +88,25 @@ test("PLN-1: 個人と組織の Project 一覧を読み込む", async () => {
       },
     };
     requests.push(`${owner}:${variables.after}`);
-    return Response.json({ data: { [owner]: { projectsV2 } } });
+    const viewer = { id: "user-id" };
+    return Response.json({
+      data: variables.login
+        ? { viewer, organization: { id: "org-id", projectsV2 } }
+        : { viewer: { ...viewer, projectsV2 } },
+    });
   });
 
-  expect(await store.listProjects("")).toHaveLength(2);
-  expect(await store.listProjects("org")).toHaveLength(2);
+  const projects = [project, { ...project, id: "P2" }];
+  expect(await store.listProjects("")).toEqual({
+    viewerId: "user-id",
+    ownerId: "user-id",
+    projects,
+  });
+  expect(await store.listProjects("org")).toEqual({
+    viewerId: "user-id",
+    ownerId: "org-id",
+    projects,
+  });
   expect(requests).toEqual([
     "viewer:null",
     "viewer:next",
