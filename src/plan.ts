@@ -1,4 +1,9 @@
 export type Project = { id: string; title: string; number: number };
+export type ProjectCatalog = {
+  viewerId: string;
+  ownerId: string;
+  projects: Project[];
+};
 
 export type Dependency = {
   from: string;
@@ -161,7 +166,10 @@ export type PlanAccess = {
 };
 
 export interface PlanStore {
-  listProjects(organization: string, signal?: AbortSignal): Promise<Project[]>;
+  listProjects(
+    organization: string,
+    signal?: AbortSignal,
+  ): Promise<ProjectCatalog>;
   readPlan(
     project: Project,
     signal?: AbortSignal,

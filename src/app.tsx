@@ -1,4 +1,4 @@
-import { type SubmitEvent, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { loadPlanCache, savePlanCache } from "./draft-storage";
 import { createGitHubStore, GitHubError } from "./github";
 import { type Language, messages } from "./messages";
@@ -6,7 +6,13 @@ import type { Plan, PlanDates, PlanStore, Project, SetupPreview } from "./plan";
 import { PlanView } from "./plan-view";
 import { SetupView } from "./setup-view";
 import { wbsMessages } from "./wbs-messages";
-import { clearToken, loadToken, saveToken } from "./token-storage";
+import {
+  clearToken,
+  loadToken,
+  type ProjectResume,
+  rememberProject,
+  saveToken,
+} from "./token-storage";
 
 function savedToken() {
   if (typeof window === "undefined") return null;
@@ -22,7 +28,13 @@ function initialLanguage(): Language {
   return navigator.language.startsWith("ja") ? "ja" : "en";
 }
 
-type Connection = { store: PlanStore; projects: Project[] };
+type Connection = {
+  store: PlanStore;
+  projects: Project[];
+  resume: ProjectResume;
+  token: string;
+  remembered: boolean;
+};
 type Feedback = GitHubError | "storage" | null;
 
 export function App() {
@@ -40,8 +52,10 @@ export function App() {
   const [preview, setPreview] = useState<SetupPreview | null>(null);
   const [setupSaved, setSetupSaved] = useState(false);
   const [pending, setPending] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [removed, setRemoved] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const operation = useRef<AbortController | null>(null);
   const openStarted = useRef<number | null>(null);
   const tokenInput = useRef<HTMLInputElement>(null);
@@ -58,12 +72,14 @@ export function App() {
       : "setup"
     : plan
       ? "plan"
-      : connection
-        ? "projects"
-        : "connect";
+      : resuming
+        ? "resuming"
+        : connection
+          ? "projects"
+          : "connect";
   useEffect(() => {
-    if (screen !== "connect") title.current?.focus();
-  }, [screen]);
+    if (screen !== "connect" || removed) title.current?.focus();
+  }, [screen, removed]);
 
   useEffect(() => {
     if (!plan || openStarted.current === null) return;
@@ -111,29 +127,62 @@ export function App() {
     }
   }
 
-  function connect(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const useSaved =
-      (event.nativeEvent.submitter as HTMLButtonElement | null)?.value ===
-      "saved";
-    const token = useSaved
-      ? savedToken()?.token
-      : tokenInput.current?.value.trim();
-    if (!token) return;
+  function connect(useSaved: boolean) {
+    const previous = useSaved ? savedToken() : null;
+    const token = useSaved ? previous?.token : tokenInput.current?.value.trim();
+    if (!token) {
+      if (useSaved) setSaved(false);
+      return;
+    }
+    const owner = previous?.resume?.organization ?? organization.trim();
+    const remembered = previous?.remembered ?? remember;
     void run(async (signal) => {
       const store = createGitHubStore(token);
-      const projects = await store.listProjects(organization.trim(), signal);
+      const { viewerId, ownerId, projects } = await store.listProjects(
+        owner,
+        signal,
+      );
       if (signal.aborted) return;
+      const last = previous?.resume;
+      const project =
+        last?.viewerId === viewerId && last.ownerId === ownerId
+          ? projects.find(({ id }) => id === last.projectId)
+          : undefined;
+      const resume = {
+        organization: owner,
+        viewerId,
+        ownerId,
+        projectId: project?.id,
+      };
       try {
-        saveToken(sessionStorage, localStorage, token, remember);
+        if (previous) {
+          const current = savedToken();
+          if (current?.token !== token || current.remembered !== remembered) {
+            setSaved(Boolean(current));
+            setFeedback("storage");
+            return;
+          }
+        }
+        saveToken(sessionStorage, localStorage, token, remembered, resume);
       } catch {
         setSaved(Boolean(savedToken()));
         setFeedback("storage");
         return;
       }
       setSaved(true);
-      setSelectedId(projects[0]?.id ?? "");
-      setConnection({ store, projects });
+      setOrganization(owner);
+      setRemember(remembered);
+      setSelectedId(project?.id ?? projects[0]?.id ?? "");
+      const next = { store, projects, resume, token, remembered };
+      setConnection(next);
+      if (project) {
+        setResuming(true);
+        try {
+          await readProject(next, project, signal);
+        } finally {
+          if (!signal.aborted) setResuming(false);
+        }
+      }
     });
   }
 
@@ -147,6 +196,7 @@ export function App() {
     setCached(false);
     resetSetup();
     setRemember(false);
+    setOrganization("");
     if (tokenInput.current) tokenInput.current.value = "";
     try {
       clearToken(sessionStorage, localStorage);
@@ -159,56 +209,77 @@ export function App() {
     }
   }
 
-  function openProject(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function openProject() {
     const project = connection?.projects.find(({ id }) => id === selectedId);
     if (!project || !connection) return;
-    if (operation.current) return;
-    const { store } = connection;
+    void run((signal) => readProject(connection, project, signal));
+  }
+
+  async function readProject(
+    current: Connection,
+    project: Project,
+    signal: AbortSignal,
+  ) {
+    const { store } = current;
     openStarted.current = performance.now();
     performance.clearMeasures("gitplan:cached-project");
-    void run(async (signal) => {
-      let settled = false;
-      try {
-        const result = await store.readPlan(
-          project,
-          signal,
-          ({ viewerId, settings }) => {
-            void (async () => {
-              const previous = await loadPlanCache(viewerId, project.id);
-              if (!previous || settled || signal.aborted) return;
-              const allowed = await store.verifyIssueAccess(
-                viewerId,
-                [...previous.tasks.keys()],
-                signal,
-              );
-              if (!allowed || settled || signal.aborted) return;
-              setCached(true);
-              setPlan({
-                ...previous,
-                project,
-                settings,
-                viewerId: undefined,
-                canInitialize: false,
-              });
-            })().catch(() => {});
-          },
-        );
-        if (signal.aborted) return;
-        setCached(false);
-        setPlan(result);
-        void savePlanCache(result).catch(() => {});
-      } catch (error) {
-        if (!signal.aborted) {
-          openStarted.current = null;
-          setCached(false);
-          setPlan(null);
-        }
-        throw error;
-      } finally {
-        settled = true;
+    let settled = false;
+    try {
+      const result = await store.readPlan(
+        project,
+        signal,
+        ({ viewerId, settings }) => {
+          if (viewerId !== current.resume.viewerId) return;
+          void (async () => {
+            const previous = await loadPlanCache(viewerId, project.id);
+            if (!previous || settled || signal.aborted) return;
+            const allowed = await store.verifyIssueAccess(
+              viewerId,
+              [...previous.tasks.keys()],
+              signal,
+            );
+            if (!allowed || settled || signal.aborted) return;
+            setCached(true);
+            setPlan({
+              ...previous,
+              project,
+              settings,
+              viewerId: undefined,
+              canInitialize: false,
+            });
+          })().catch(() => {});
+        },
+      );
+      if (signal.aborted) return;
+      if (result.viewerId && result.viewerId !== current.resume.viewerId) {
+        throw new GitHubError("permissions");
       }
-    });
+      setCached(false);
+      setPlan(result);
+      void savePlanCache(result).catch(() => {});
+      try {
+        rememberProject(
+          current.remembered ? localStorage : sessionStorage,
+          current.token,
+          current.resume,
+          project.id,
+        );
+      } catch {
+        setFeedback("storage");
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        openStarted.current = null;
+        setCached(false);
+        setPlan(null);
+        if (error instanceof GitHubError && error.kind === "token") {
+          setConnection(null);
+        }
+      }
+      throw error;
+    } finally {
+      settled = true;
+    }
   }
 
   function closeProject() {
@@ -233,6 +304,8 @@ export function App() {
   }
 
   function resetSetup() {
+    setPaletteOpen(false);
+    setResuming(false);
     setSettingUp(false);
     setPreview(null);
     setSetupSaved(false);
@@ -290,7 +363,20 @@ export function App() {
   );
 
   return (
-    <main className={plan && !settingUp ? "workspace" : "setup"}>
+    <main
+      className={screen === "plan" ? "workspace" : "setup"}
+      onKeyDown={(event) => {
+        if (
+          screen === "plan" &&
+          !paletteOpen &&
+          (event.metaKey || event.ctrlKey) &&
+          event.key.toLowerCase() === "k"
+        ) {
+          event.preventDefault();
+          setPaletteOpen(true);
+        }
+      }}
+    >
       <header className="app-header">
         <div className="brand">
           <span className="brand-icon" aria-hidden="true">
@@ -301,10 +387,39 @@ export function App() {
           <h1>GitPlan</h1>
         </div>
         <div className="header-actions">
+          {screen === "plan" && (
+            <>
+              <button type="button" className="quiet" onClick={closeProject}>
+                {text.back}
+              </button>
+              <button
+                type="button"
+                className="icon-button quiet"
+                aria-label={text.commandPalette}
+                aria-haspopup="dialog"
+                title={`${text.commandPalette} (Cmd/Ctrl+K)`}
+                onClick={() => setPaletteOpen(true)}
+              >
+                <span aria-hidden="true">⌘</span>
+              </button>
+            </>
+          )}
           {saved && (
-            <button type="button" className="quiet" onClick={disconnect}>
-              {text.clear}
-            </button>
+            <details className="connection-menu">
+              <summary>{text.connectionMenu}</summary>
+              <div className="connection-menu-panel">
+                <p id="disconnect-hint" className="secondary">
+                  {text.clearHint}
+                </p>
+                <button
+                  type="button"
+                  aria-describedby="disconnect-hint"
+                  onClick={disconnect}
+                >
+                  {text.clear}
+                </button>
+              </div>
+            </details>
           )}
           <select
             aria-label={text.language}
@@ -343,17 +458,27 @@ export function App() {
           }}
         />
       ) : plan && connection ? (
-        <PlanView
-          key={`${plan.project.id}:${cached ? "cached" : "current"}`}
-          cached={cached}
-          store={connection.store}
-          plan={plan}
-          language={language}
-          headingRef={title}
-          setupSaved={setupSaved}
-          onSetup={() => setSettingUp(true)}
-          onBack={closeProject}
-        />
+        <>
+          {alert}
+          <PlanView
+            key={`${plan.project.id}:${cached ? "cached" : "current"}`}
+            cached={cached}
+            store={connection.store}
+            plan={plan}
+            language={language}
+            headingRef={title}
+            setupSaved={setupSaved}
+            onSetup={() => setSettingUp(true)}
+            paletteOpen={paletteOpen}
+            onClosePalette={() => setPaletteOpen(false)}
+          />
+        </>
+      ) : screen === "resuming" ? (
+        <section className="setup-card">
+          <h2 ref={title} tabIndex={-1}>
+            {text.opening}
+          </h2>
+        </section>
       ) : connection ? (
         <section className="setup-card">
           <button
@@ -366,25 +491,37 @@ export function App() {
           <h2 ref={title} tabIndex={-1}>
             {text.projectsTitle}
           </h2>
-          <p className="secondary">{text.projectsIntro}</p>
+          <p className="secondary">
+            {connection.resume.organization || text.personal}
+          </p>
           {alert}
           {connection.projects.length ? (
-            <form className="form" onSubmit={openProject}>
-              <label htmlFor="project">
-                {organization.trim() || text.personal}
-              </label>
-              <select
-                id="project"
-                value={selectedId}
+            <form
+              className="form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                openProject();
+              }}
+            >
+              <fieldset
+                className="project-list"
                 disabled={pending}
-                onChange={(event) => setSelectedId(event.currentTarget.value)}
+                aria-label={text.projectsTitle}
               >
                 {connection.projects.map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.title} · #{project.number}
-                  </option>
+                  <label key={project.id} className="project-option">
+                    <input
+                      type="radio"
+                      name="project"
+                      value={project.id}
+                      checked={selectedId === project.id}
+                      onChange={() => setSelectedId(project.id)}
+                    />
+                    <span>{project.title}</span>
+                    <small>#{project.number}</small>
+                  </label>
                 ))}
-              </select>
+              </fieldset>
               <button className="primary" type="submit" disabled={pending}>
                 {pending ? text.opening : text.open}
               </button>
@@ -398,7 +535,9 @@ export function App() {
           <div className="connection-meta">
             <span>{text.github}</span>
           </div>
-          <h2>{text.connectTitle}</h2>
+          <h2 ref={title} tabIndex={-1}>
+            {text.connectTitle}
+          </h2>
           <p className="secondary">{text.connectIntro}</p>
           {alert}
           {removed && (
@@ -406,7 +545,27 @@ export function App() {
               {text.cleared}
             </p>
           )}
-          <form className="form" onSubmit={connect} autoComplete="off">
+          {saved && (
+            <div className="resume-action">
+              <button
+                type="button"
+                aria-describedby="resume-hint"
+                disabled={pending}
+                onClick={() => connect(true)}
+              >
+                {text.useSaved}
+              </button>
+              <small id="resume-hint">{text.resumeHint}</small>
+            </div>
+          )}
+          <form
+            className="form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              connect(false);
+            }}
+            autoComplete="off"
+          >
             <div className="field">
               <label htmlFor="token">{text.token}</label>
               <input
@@ -449,16 +608,6 @@ export function App() {
             <button className="primary" type="submit" disabled={pending}>
               {pending ? text.connecting : text.connect}
             </button>
-            {saved && (
-              <button
-                type="submit"
-                value="saved"
-                formNoValidate
-                disabled={pending}
-              >
-                {text.useSaved}
-              </button>
-            )}
           </form>
           <details className="token-help" open>
             <summary>{text.permissionsTitle}</summary>

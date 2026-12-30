@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { Language } from "./messages";
+import { type Language, messages } from "./messages";
 
 export type Command = {
   name: string;
@@ -18,12 +18,14 @@ export function CommandPalette({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const search = useRef<HTMLInputElement>(null);
+  const backdropPressed = useRef(false);
   const [query, setQuery] = useState("");
   const available = commands.filter(
     ({ name, disabled }) =>
       !disabled &&
       name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
   );
+  const text = messages[language];
   const label = language === "ja" ? "コマンドを検索" : "Find a command";
   useLayoutEffect(() => {
     const element = dialog.current;
@@ -32,8 +34,13 @@ export function CommandPalette({
     return () => element?.close();
   }, []);
 
-  function run(command: Command) {
+  function dismiss() {
     dialog.current?.close();
+    onClose();
+  }
+
+  function run(command: Command) {
+    dismiss();
     command.run();
   }
 
@@ -41,8 +48,28 @@ export function CommandPalette({
     <dialog
       ref={dialog}
       className="command-palette"
-      aria-label={label}
-      onClose={onClose}
+      aria-label={text.commandPalette}
+      onCancel={(event) => {
+        event.preventDefault();
+        dismiss();
+      }}
+      onPointerDown={(event) => {
+        const { left, right, top, bottom } =
+          event.currentTarget.getBoundingClientRect();
+        backdropPressed.current =
+          event.button === 0 &&
+          event.target === event.currentTarget &&
+          (event.clientX < left ||
+            event.clientX >= right ||
+            event.clientY < top ||
+            event.clientY >= bottom);
+      }}
+      onPointerUp={(event) => {
+        if (backdropPressed.current && event.target === event.currentTarget) {
+          dismiss();
+        }
+        backdropPressed.current = false;
+      }}
     >
       <form
         onSubmit={(event) => {
@@ -58,6 +85,9 @@ export function CommandPalette({
           value={query}
           onChange={(event) => setQuery(event.currentTarget.value)}
         />
+        <button type="button" className="quiet" onClick={dismiss}>
+          {text.closePalette}
+        </button>
       </form>
       <ul>
         {available.map((command) => (

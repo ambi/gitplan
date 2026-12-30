@@ -62,7 +62,8 @@ type Props = {
   setupSaved: boolean;
   cached: boolean;
   onSetup: () => void;
-  onBack: () => void;
+  paletteOpen: boolean;
+  onClosePalette: () => void;
 };
 
 export function PlanView({
@@ -73,7 +74,8 @@ export function PlanView({
   setupSaved,
   cached,
   onSetup,
-  onBack,
+  paletteOpen,
+  onClosePalette,
 }: Props) {
   const text = messages[language];
   const editText = wbsMessages[language];
@@ -97,7 +99,6 @@ export function PlanView({
   const selectionAnchor = useRef<string | undefined>(undefined);
   const [clipboard, setClipboard] = useState<Task[]>([]);
   const [bulkDuration, setBulkDuration] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
   const [detailId, setDetailId] = useState<string>();
   const [entry, setEntry] = useState<{
     value: string;
@@ -906,11 +907,6 @@ export function PlanView({
       onKeyDown={(event) => {
         if (!(event.metaKey || event.ctrlKey) || paletteOpen) return;
         const key = event.key.toLowerCase();
-        if (key === "k") {
-          event.preventDefault();
-          setPaletteOpen(true);
-          return;
-        }
         if (
           !editing ||
           disabled ||
@@ -935,7 +931,7 @@ export function PlanView({
       {paletteOpen && (
         <CommandPalette
           language={language}
-          onClose={() => setPaletteOpen(false)}
+          onClose={onClosePalette}
           commands={[
             {
               name: editing ? editText.done : editText.edit,
@@ -978,16 +974,6 @@ export function PlanView({
       )}
       <div className="plan-toolbar">
         <div className="plan-heading">
-          <button className="back quiet" type="button" onClick={onBack}>
-            ← {text.back}
-          </button>
-          <button
-            className="quiet"
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-          >
-            {editText.commands}
-          </button>
           <h2 id="plan-title" ref={headingRef} tabIndex={-1}>
             {plan.project.title}
           </h2>
