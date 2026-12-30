@@ -349,6 +349,30 @@ main {
 .chart-controls {
   flex-wrap: wrap;
 }
+.plan-export-menu {
+  position: relative;
+}
+.plan-export-menu summary {
+  padding: 8px;
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+.plan-export-options {
+  position: absolute;
+  z-index: 5;
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  display: grid;
+  gap: 4px;
+  width: max-content;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  box-shadow: 0 8px 24px #163b2620;
+}
 .segmented {
   background: #daeae2;
   padding: 4px;
@@ -402,14 +426,45 @@ main {
 }
 .column-settings {
   margin-bottom: 12px;
+  max-inline-size: 25rem;
+  min-inline-size: 0;
 }
-.column-settings > div {
+.column-settings ol {
+  list-style: none;
+  padding: 0;
+  margin-block: 8px;
+}
+.column-settings > ol > li {
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(120px, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 8px;
-  max-width: 360px;
-  margin-block: 4px;
+  gap: 6px;
+  padding-block: 3px;
+}
+.column-settings li[data-drop-side]::after {
+  position: absolute;
+  inset-inline: 0;
+  border-block-start: 3px solid var(--accent);
+  pointer-events: none;
+  content: "";
+}
+.column-settings li[data-drop-side="before"]::after {
+  inset-block-start: -1px;
+}
+.column-settings li[data-drop-side="after"]::after {
+  inset-block-end: -1px;
+}
+.column-drag-handle {
+  padding-inline: 6px;
+  color: var(--muted);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.column-settings button[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
 }
 .table-header,
 .chart-header {

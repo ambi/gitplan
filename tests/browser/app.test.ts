@@ -1277,6 +1277,35 @@ test("EXP-1: 表とガントチャートを印刷用に描画し、SVG を保存
     await view.evaluate(`(() => { window.print = () => {
       window.printedPlan = document.querySelector(".plan-print").textContent;
     }; })()`);
+    const openExport = async () => {
+      const summary = "details.plan-export-menu > summary";
+      await expect
+        .poll(() =>
+          view.evaluate(
+            `Boolean(document.querySelector(${JSON.stringify(summary)}))`,
+          ),
+        )
+        .toBe(true);
+      await view.evaluate(
+        `document.querySelector(${JSON.stringify(summary)}).click()`,
+      );
+      expect(
+        await view.evaluate('document.querySelector(".plan-export-menu").open'),
+      ).toBe(true);
+    };
+    const openPalette = async () => {
+      await view.evaluate(
+        "document.querySelector('[aria-label=\"Command palette\"]').click()",
+      );
+      await expect
+        .poll(() =>
+          view.evaluate(
+            'Boolean(document.querySelector(".command-palette[open]"))',
+          ),
+        )
+        .toBe(true);
+    };
+    await openExport();
     await clickButton(view, "Print / PDF");
     await expect
       .poll(() => view.evaluate("window.printedPlan"))
@@ -1285,6 +1314,15 @@ test("EXP-1: 表とガントチャートを印刷用に描画し、SVG を保存
       printBackground: true,
     })) as { data: string };
     expect(atob(pdf.data).startsWith("%PDF-")).toBe(true);
+    await view.evaluate('window.dispatchEvent(new Event("afterprint"))');
+    await openPalette();
+    await view.evaluate("window.printedPlan = undefined");
+    await view.evaluate(
+      '[...document.querySelectorAll(".command-palette button")].find(button => button.textContent === "Print / PDF").click()',
+    );
+    await expect
+      .poll(() => view.evaluate("window.printedPlan"))
+      .toContain("Preparation");
     await view.evaluate('window.dispatchEvent(new Event("afterprint"))');
     await view.evaluate(`(() => {
       URL.createObjectURL = (blob) => {
@@ -1295,6 +1333,7 @@ test("EXP-1: 表とガントチャートを印刷用に描画し、SVG を保存
         window.exportedFilename = this.download;
       };
     })()`);
+    await openExport();
     await clickButton(view, "Download SVG");
     expect(await view.evaluate("window.exportedFilename")).toBe(
       "Release plan.svg",
@@ -1302,23 +1341,119 @@ test("EXP-1: 表とガントチャートを印刷用に描画し、SVG を保存
     const svg = await view.evaluate<string>("window.exportedPlan");
     expect(svg).toContain("Publish");
     expect(svg).toContain('fill="#137b68"');
+    expect(
+      await view.evaluate('document.querySelector(".plan-export-menu").open'),
+    ).toBe(false);
+    await openPalette();
+    await view.evaluate("window.exportedFilename = undefined");
+    await view.evaluate(
+      '[...document.querySelectorAll(".command-palette button")].find(button => button.textContent === "Download SVG").click()',
+    );
+    await expect
+      .poll(() => view.evaluate("window.exportedFilename"))
+      .toBe("Release plan.svg");
   });
 }, 15_000);
 
-test("EDT-2: 表示列と並び順を計画を開き直しても復元する", async () => {
+test("EDT-2: 表示列をドラッグとキー操作で並べ替え、リセット後の列を再訪しても復元する", async () => {
   await withApp(async (view, url) => {
     await openWbs(view, url);
+    const reopen = async () => {
+      await clickButton(view, "Projects");
+      await clickButton(view, "Open project");
+      await clickButton(view, "Table columns");
+    };
     await clickButton(view, "Table columns");
-    await view.evaluate(
-      'document.querySelector(`[aria-label="Move Planned Finish up"]`).click()',
-    );
-    await view.evaluate(`[...document.querySelectorAll("label")].find(
-      label => label.textContent.trim() === "WBS" && label.querySelector("input")
-    ).querySelector("input").click()`);
     const columns = () =>
-      view.evaluate(
+      view.evaluate<string[]>(
         '[...document.querySelectorAll(".table-header th")].map(th => th.textContent)',
       );
+    const defaults = [
+      "WBS",
+      "Tasks",
+      "Planned Start",
+      "Planned Finish",
+      "Slack",
+      "%",
+      "Predecessors",
+    ];
+    const handle =
+      '.column-settings [data-column="finish"] .column-drag-handle';
+    await expect
+      .poll(() => view.evaluate(`Boolean(document.querySelector('${handle}'))`))
+      .toBe(true);
+    const source = await elementCenter(view, handle);
+    const target = await elementCenter(
+      view,
+      '.column-settings [data-column="wbs"]',
+    );
+    const point = { x: target.x, y: target.y - 5 };
+    await view.cdp("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+      ...source,
+    });
+    await view.cdp("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      buttons: 1,
+      x: source.x,
+      y: source.y - 12,
+    });
+    await view.cdp("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      buttons: 1,
+      ...point,
+    });
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector(\'.column-settings [data-column="wbs"]\')?.getAttribute("data-drop-side")',
+        ),
+      )
+      .toBe("before");
+    expect(await columns()).toEqual(defaults);
+    await view.cdp("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      button: "left",
+      clickCount: 1,
+      ...point,
+    });
+    await expect
+      .poll(columns)
+      .toEqual([
+        "Planned Finish",
+        "WBS",
+        "Tasks",
+        "Planned Start",
+        "Slack",
+        "%",
+        "Predecessors",
+      ]);
+    await view.evaluate(
+      "document.querySelector('[aria-label=\"Move Planned Finish down\"]').focus()",
+    );
+    const focusedColumnMove = () =>
+      view.evaluate('document.activeElement.getAttribute("aria-label")');
+    expect(await focusedColumnMove()).toBe("Move Planned Finish down");
+    for (const position of [1, 2]) {
+      for (const type of ["keyDown", "keyUp"]) {
+        await view.cdp("Input.dispatchKeyEvent", {
+          type,
+          key: " ",
+          code: "Space",
+          windowsVirtualKeyCode: 32,
+        });
+      }
+      await expect
+        .poll(async () => (await columns()).indexOf("Planned Finish"))
+        .toBe(position);
+      expect(await focusedColumnMove()).toBe("Move Planned Finish down");
+    }
+    await view.evaluate(
+      "document.querySelector('.column-settings [data-column=\"wbs\"] input').click()",
+    );
     await expect
       .poll(columns)
       .toEqual([
@@ -1329,7 +1464,7 @@ test("EDT-2: 表示列と並び順を計画を開き直しても復元する", a
         "%",
         "Predecessors",
       ]);
-    await openWbs(view, url);
+    await reopen();
     await expect
       .poll(columns)
       .toEqual([
@@ -1340,8 +1475,12 @@ test("EDT-2: 表示列と並び順を計画を開き直しても復元する", a
         "%",
         "Predecessors",
       ]);
+    await clickButton(view, "Reset to defaults");
+    await expect.poll(columns).toEqual(defaults);
+    await reopen();
+    await expect.poll(columns).toEqual(defaults);
   });
-}, 15_000);
+}, 20_000);
 
 test("UX-5: 閲覧権限を確認したキャッシュを先に表示し、最新の計画に切り替える", async () => {
   await withApp(async (view, url) => {

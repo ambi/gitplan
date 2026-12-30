@@ -14,6 +14,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ColumnSettings } from "./column-settings";
 import { type Command, CommandPalette } from "./command-palette";
 import { type Language, messages } from "./messages";
 import { PlanExport } from "./plan-export";
@@ -732,13 +733,6 @@ export function PlanView({
       } as CSSProperties)
     : undefined;
 
-  function moveColumn(index: number, offset: number) {
-    const order = tableColumns.map(({ id }) => id);
-    const next = index + offset;
-    [order[index], order[next]] = [order[next], order[index]];
-    wbs.setColumnLayout({ order, hidden: customColumns?.hidden ?? [] });
-  }
-
   const rows = table.getRowModel().rows;
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -993,12 +987,40 @@ export function PlanView({
         </div>
         {tasks.length > 0 && (
           <div className="chart-controls">
-            <button type="button" onClick={() => setExportKind("print")}>
-              {editText.print}
-            </button>
-            <button type="button" onClick={() => setExportKind("svg")}>
-              {editText.downloadSvg}
-            </button>
+            <details
+              className="plan-export-menu"
+              onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) {
+                  event.currentTarget.open = false;
+                }
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Escape" || !event.currentTarget.open) return;
+                event.stopPropagation();
+                event.currentTarget.open = false;
+                event.currentTarget.querySelector("summary")?.focus();
+              }}
+            >
+              <summary>{editText.export}</summary>
+              <div className="plan-export-options">
+                {(["print", "svg"] as const).map((kind) => (
+                  <button
+                    key={kind}
+                    type="button"
+                    onClick={(event) => {
+                      const menu = event.currentTarget.closest("details");
+                      if (menu) {
+                        menu.open = false;
+                        menu.querySelector("summary")?.focus();
+                      }
+                      setExportKind(kind);
+                    }}
+                  >
+                    {kind === "print" ? editText.print : editText.downloadSvg}
+                  </button>
+                ))}
+              </div>
+            </details>
             <button
               type="button"
               disabled={!wbs.canSaveLayout}
@@ -1051,49 +1073,13 @@ export function PlanView({
         />
       )}
       {columnsOpen && (
-        <fieldset className="column-settings" disabled={!wbs.canSaveLayout}>
-          <legend>{editText.columns}</legend>
-          {tableColumns.map((entry, index) => {
-            const name = String(entry.columnDef.header);
-            return (
-              <div key={entry.id}>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={entry.getIsVisible()}
-                    disabled={entry.id === "task"}
-                    onChange={(event) => {
-                      const hidden = new Set(customColumns?.hidden);
-                      if (event.currentTarget.checked) hidden.delete(entry.id);
-                      else hidden.add(entry.id);
-                      wbs.setColumnLayout({
-                        order: tableColumns.map(({ id }) => id),
-                        hidden: [...hidden],
-                      });
-                    }}
-                  />
-                  {name}
-                </label>
-                <button
-                  type="button"
-                  aria-label={editText.columnUp(name)}
-                  disabled={index === 0}
-                  onClick={() => moveColumn(index, -1)}
-                >
-                  ←
-                </button>
-                <button
-                  type="button"
-                  aria-label={editText.columnDown(name)}
-                  disabled={index === tableColumns.length - 1}
-                  onClick={() => moveColumn(index, 1)}
-                >
-                  →
-                </button>
-              </div>
-            );
-          })}
-        </fieldset>
+        <ColumnSettings
+          columns={tableColumns}
+          layout={customColumns}
+          language={language}
+          disabled={!wbs.canSaveLayout}
+          onChange={wbs.setColumnLayout}
+        />
       )}
       {plan.settings && (
         <div className="wbs-actions">
