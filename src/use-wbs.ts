@@ -142,6 +142,7 @@ function delay(ms: number, signal: AbortSignal) {
 // GitHub may count writes from other clients as well. The API response takes
 // precedence over this account-wide limit for writes from the open app.
 const writeTimes = new Map<string, number[]>();
+const localDraftLocks = new Map<string, Promise<void>>();
 async function waitForWrite(account: string, signal: AbortSignal) {
   let writes = writeTimes.get(account);
   if (!writes) {
@@ -231,32 +232,48 @@ export function useWbs(opened: Plan, store: PlanStore) {
       }
     }
 
+    async function restoreWithLock(draftKey: string) {
+      // A plan can reopen in this tab before its previous view finishes saving.
+      const previous = localDraftLocks.get(draftKey);
+      const restored = (async () => {
+        await previous?.catch(() => {});
+        if (signal.aborted) return;
+        await navigator.locks.request(
+          `gitplan:wbs:${draftKey}`,
+          { ifAvailable: true },
+          async (lock) => {
+            if (signal.aborted) return;
+            if (!lock) {
+              setProblem("locked");
+              return;
+            }
+            await restore(draftKey);
+            if (!signal.aborted) {
+              await new Promise<void>((resolve) =>
+                signal.addEventListener("abort", () => resolve(), {
+                  once: true,
+                }),
+              );
+            }
+            await writeTail.current.catch(() => {});
+          },
+        );
+      })();
+      localDraftLocks.set(draftKey, restored);
+      try {
+        await restored;
+      } catch {
+        if (!signal.aborted) setProblem("storage");
+      } finally {
+        if (localDraftLocks.get(draftKey) === restored) {
+          localDraftLocks.delete(draftKey);
+        }
+      }
+    }
+
     if (key) {
       if (navigator.locks) {
-        void navigator.locks
-          .request(
-            `gitplan:wbs:${key}`,
-            { ifAvailable: true },
-            async (lock) => {
-              if (signal.aborted) return;
-              if (!lock) {
-                setProblem("locked");
-                return;
-              }
-              await restore(key);
-              if (!signal.aborted) {
-                await new Promise<void>((resolve) =>
-                  signal.addEventListener("abort", () => resolve(), {
-                    once: true,
-                  }),
-                );
-              }
-              await writeTail.current.catch(() => {});
-            },
-          )
-          .catch(() => {
-            if (!signal.aborted) setProblem("storage");
-          });
+        void restoreWithLock(key);
       } else {
         void restore(key);
       }
@@ -632,7 +649,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
     applyMode,
     changeApplyMode,
     canSaveLayout: ready && !applying,
-    setColumnLayout: (columnLayout: ColumnLayout) => {
+    setColumnLayout: (columnLayout?: ColumnLayout) => {
       if (ready && !writing.current) {
         void commit({ ...latest.current, columnLayout });
       }
