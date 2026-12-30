@@ -178,12 +178,21 @@ export function useWbs(opened: Plan, store: PlanStore) {
   const [rejectedCycle, setRejectedCycle] = useState<string[]>();
   const [rateUntil, setRateUntil] = useState(0);
   const [clock, setClock] = useState(Date.now);
+  // Temporary task IDs replaced by issue IDs while this view is open.
+  const [issueIds, setIssueIds] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
   const latest = useRef(draft);
   const refresh = useRef<Promise<void> | undefined>(undefined);
   const lifetime = useRef<AbortController | null>(null);
   const writing = useRef(false);
   const writeTail = useRef(Promise.resolve());
   const retryAt = useRef(0);
+
+  function commitIssue(id: string, issue: Parameters<typeof identifyTask>[2]) {
+    setIssueIds((known) => new Map(known).set(id, issue.id));
+    return commit(identifyTask(latest.current, id, issue));
+  }
 
   function commit(next: Draft) {
     latest.current = next;
@@ -518,7 +527,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
           const issue = await store.findCreatedIssue(task, signal);
           signal.throwIfAborted();
           if (!issue) throw new GitHubError("creationUncertain");
-          await commit(identifyTask(latest.current, task.id, issue));
+          await commitIssue(task.id, issue);
           continue;
         }
         await waitForWrite(account, signal);
@@ -547,7 +556,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
           throw error;
         }
         signal.throwIfAborted();
-        await commit(identifyTask(latest.current, task.id, issue));
+        await commitIssue(task.id, issue);
       }
 
       while (true) {
@@ -635,6 +644,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
   return {
     plan: visiblePlan,
     draft,
+    issueIds,
     editable,
     applying,
     changes,

@@ -19,7 +19,8 @@ export type Edit =
   | { kind: "paste"; tasks: Task[]; after?: string }
   | { kind: "bulkDuration"; ids: ReadonlySet<string>; duration: number }
   | { kind: "rename"; id: string; title: string }
-  | { kind: "up" | "down" | "indent" | "outdent" | "remove"; id: string }
+  | { kind: "up" | "down" | "indent" | "outdent"; id: string }
+  | { kind: "remove"; ids: ReadonlySet<string> }
   | {
       kind: "move";
       id: string;
@@ -34,8 +35,11 @@ export function siblings(tasks: readonly Task[], parent?: string) {
   );
 }
 
-export function descendants(tasks: readonly Task[], id: string) {
-  const found = new Set([id]);
+export const descendants = (tasks: readonly Task[], id: string) =>
+  families(tasks, [id]);
+
+export function families(tasks: readonly Task[], ids: Iterable<string>) {
+  const found = new Set(ids);
   for (const parent of found) {
     for (const task of tasks) {
       if (task.parent === parent) found.add(task.id);
@@ -76,6 +80,12 @@ export function editTasks(tasks: Task[], edit: Edit): Task[] {
         : task;
     });
   }
+  if (edit.kind === "remove") {
+    const removed = families(tasks, edit.ids);
+    return tasks.some(({ id }) => removed.has(id))
+      ? tasks.filter(({ id }) => !removed.has(id))
+      : tasks;
+  }
   const task = tasks.find(({ id }) => id === edit.id);
   if (!task) return tasks;
   if (edit.kind === "schedule") {
@@ -89,10 +99,6 @@ export function editTasks(tasks: Task[], edit: Edit): Task[] {
     return title && title !== task.title
       ? tasks.map((entry) => (entry === task ? { ...task, title } : entry))
       : tasks;
-  }
-  if (edit.kind === "remove") {
-    const removed = descendants(tasks, task.id);
-    return tasks.filter(({ id }) => !removed.has(id));
   }
 
   const parent = tasks.find(({ id }) => id === task.parent);

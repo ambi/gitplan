@@ -1013,7 +1013,7 @@ test("PLN-2: 了承後に設定を保存し、応答が失われたあとも重�
 }, 15_000);
 
 async function clickButton(view: Bun.WebView, label: string) {
-  const find = `[...document.querySelectorAll("button")].find(button => !button.disabled && button.textContent.trim() === ${JSON.stringify(label)})`;
+  const find = `[...document.querySelectorAll("button")].find(button => !button.disabled && [...button.childNodes].filter(node => node.nodeName !== "KBD").map(node => node.textContent).join("").trim() === ${JSON.stringify(label)})`;
   await expect
     .poll(() => view.evaluate(`Boolean(${find})`), { timeout: 3000 })
     .toBe(true);
@@ -1024,7 +1024,7 @@ async function openWbs(view: Bun.WebView, url: URL) {
   await load(view, new URL("/mock?wbs", url));
   await connect(view, "fixture-wbs");
   await clickButton(view, "Open project");
-  await clickButton(view, "Edit WBS");
+  await waitForRows(view);
 }
 
 async function taskKey(
@@ -1040,17 +1040,365 @@ async function taskKey(
   })()`);
 }
 
+async function waitForRows(view: Bun.WebView) {
+  await expect
+    .poll(
+      () => view.evaluate("Boolean(document.querySelector('[data-wbs-task]'))"),
+      { timeout: 3000 },
+    )
+    .toBe(true);
+}
+
 async function enterName(view: Bun.WebView, title: string) {
   await expect
-    .poll(() => view.evaluate('Boolean(document.querySelector("#wbs-entry"))'))
+    .poll(() =>
+      view.evaluate('Boolean(document.querySelector(".task-name-input"))'),
+    )
     .toBe(true);
   await view.evaluate(`(() => {
-    const input = document.querySelector("#wbs-entry");
+    const input = document.querySelector(".task-name-input");
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(title)});
     input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
   })()`);
-  await clickButton(view, "Done");
 }
+
+async function openDetails(view: Bun.WebView, title: string) {
+  await view.evaluate(
+    `document.querySelector('button[aria-label="Row actions · ${title}"]').click()`,
+  );
+  await clickButton(view, "Task details");
+}
+
+// Bun.WebView.press does not support function keys.
+async function pressF2(view: Bun.WebView) {
+  const key = { key: "F2", code: "F2", windowsVirtualKeyCode: 113 };
+  await view.cdp("Input.dispatchKeyEvent", { type: "keyDown", ...key });
+  await view.cdp("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+}
+
+const focusRow = (view: Bun.WebView, id: string) =>
+  view.evaluate(`document.querySelector('[data-wbs-task="${id}"]').focus()`);
+
+const focusedRow = (view: Bun.WebView) =>
+  view.evaluate("document.activeElement?.dataset?.wbsTask ?? null");
+
+const outline = (view: Bun.WebView) =>
+  view.evaluate<string[]>(
+    `[...document.querySelectorAll(".task-row")]
+      .sort((a, b) => a.ariaRowIndex - b.ariaRowIndex)
+      .map(row => row.querySelector(".wbs").textContent + " " +
+        (row.querySelector(".task-name-input") ? "[input]" : row.querySelector("[data-wbs-task] span").textContent))`,
+  );
+
+test("WBS-1、UX-1: 行の中で続けて追加し、改名を取り消すと元の名前に戻る", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await focusRow(view, "a");
+    await view.press("Enter");
+    await expect
+      .poll(() => outline(view))
+      .toEqual(["1 Preparation", "2 [input]", "3 Review", "4 Publish"]);
+    await view.type("Draft notes");
+    await view.press("Enter");
+    await expect
+      .poll(() => outline(view))
+      .toEqual([
+        "1 Preparation",
+        "2 Draft notes",
+        "3 [input]",
+        "4 Review",
+        "5 Publish",
+      ]);
+    await view.type("Check links");
+    await view.press("Enter");
+    await view.press("Enter");
+    const added = [
+      "1 Preparation",
+      "2 Draft notes",
+      "3 Check links",
+      "4 Review",
+      "5 Publish",
+    ];
+    await expect.poll(() => outline(view)).toEqual(added);
+    await expect
+      .poll(() => view.evaluate("document.activeElement.textContent"))
+      .toContain("Check links");
+
+    await view.press("Enter", { modifiers: ["Control"] });
+    await view.type(" again");
+    await view.press("Escape");
+    await expect.poll(() => outline(view)).toEqual(added);
+    await pressF2(view);
+    await view.press("End");
+    await view.type(" again");
+    await view.press("Enter");
+    await expect
+      .poll(() => outline(view))
+      .toEqual(added.with(2, "3 Check links again"));
+
+    // 入力中の Tab は名前を確定し、階層を変えない。
+    await pressF2(view);
+    await view.press("End");
+    await view.type("!");
+    await view.press("Tab");
+    await expect
+      .poll(() => outline(view))
+      .toEqual(added.with(2, "3 Check links again!"));
+
+    // 日本語入力の変換を確定する Enter では、名前を確定しない。
+    await focusRow(view, "b");
+    await pressF2(view);
+    await expect
+      .poll(() => view.evaluate("document.activeElement.className"))
+      .toBe("task-name-input");
+    await view.evaluate(
+      `document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }))`,
+    );
+    expect(await outline(view)).toContain("4 [input]");
+  });
+}, 20_000);
+
+test("WBS-1、UX-1、UX-3: 続けて並べ替えて階層を変え、Esc の後の Tab で表を出る", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await focusRow(view, "c");
+    await view.press("ArrowUp", { modifiers: ["Alt"] });
+    await view.press("ArrowUp", { modifiers: ["Alt"] });
+    await expect
+      .poll(() => outline(view))
+      .toEqual(["1 Publish", "2 Preparation", "3 Review"]);
+    await view.press("ArrowDown", { modifiers: ["Alt"] });
+    await view.press("ArrowDown", { modifiers: ["Alt"] });
+    await expect
+      .poll(() => outline(view))
+      .toEqual(["1 Preparation", "2 Review", "3 Publish"]);
+    expect(await focusedRow(view)).toBe("c");
+    await view.press("Tab");
+    await expect
+      .poll(() => outline(view))
+      .toEqual(["1 Preparation", "2 Review", "2.1 Publish"]);
+    // これ以上深くできないときも、行から移動せずに理由を示す。
+    await view.press("Tab");
+    expect(await focusedRow(view)).toBe("c");
+    expect(
+      await view.evaluate("document.querySelector('.table-hint').textContent"),
+    ).toContain("cannot move to that level");
+    await view.press("Tab", { modifiers: ["Shift"] });
+    await expect
+      .poll(() => outline(view))
+      .toEqual(["1 Preparation", "2 Review", "3 Publish"]);
+
+    const inTable = "Boolean(document.activeElement.closest('.table-pane'))";
+    await view.press("Escape");
+    await view.press("Tab", { modifiers: ["Shift"] });
+    expect(await view.evaluate(inTable)).toBe(false);
+    await focusRow(view, "c");
+    await view.press("Escape");
+    await view.press("Tab");
+    expect(await view.evaluate(inTable)).toBe(false);
+    expect(await outline(view)).toEqual([
+      "1 Preparation",
+      "2 Review",
+      "3 Publish",
+    ]);
+  });
+}, 20_000);
+
+test("WBS-4、SYN-2: キー操作で二件を続けて外し、複数選択でまとめて外して元に戻す", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await focusRow(view, "a");
+    await view.press("Delete");
+    await expect.poll(() => focusedRow(view)).toBe("b");
+    expect(
+      await view.evaluate("document.querySelector('.table-hint').textContent"),
+    ).toContain("The GitHub issue and its parent stay as they are");
+    await view.press("Backspace");
+    await expect.poll(() => outline(view)).toEqual(["1 Publish"]);
+    await expect.poll(() => focusedRow(view)).toBe("c");
+    await clickButton(view, "Undo");
+    await clickButton(view, "Undo");
+    const all = ["1 Preparation", "2 Review", "3 Publish"];
+    await expect.poll(() => outline(view)).toEqual(all);
+
+    await focusRow(view, "c");
+    await view.press("Tab");
+    await focusRow(view, "a");
+    await view.press("ArrowDown", { modifiers: ["Shift"] });
+    await view.press("Delete");
+    await expect
+      .poll(() =>
+        view.evaluate("document.querySelector('.remove-dialog')?.textContent"),
+      )
+      .toContain("2 selected tasks and 1 child tasks");
+    await view.press("Escape");
+    await expect.poll(() => focusedRow(view)).toBe("b");
+    expect(await outline(view)).toHaveLength(3);
+    await view.press("Delete");
+    await clickButton(view, "Remove from project");
+    await expect.poll(() => outline(view)).toEqual([]);
+    await clickButton(view, "Undo");
+    await expect.poll(() => outline(view)).toHaveLength(3);
+    expect(await view.evaluate("window.wbsWrites")).toEqual([]);
+  });
+}, 20_000);
+
+test("WBS-1、EDT-1: マウスで行を選び、メニューから編集し、表の外でも対象が分かる", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&gantt", url));
+    await connect(view, "fixture-schedule");
+    await clickButton(view, "Open project");
+    await waitForRows(view);
+    const cell = (id: string) =>
+      elementCenter(view, `tr:has([data-wbs-task="${id}"]) .wbs`);
+    const mouse = async (
+      id: string,
+      button: "left" | "right" = "left",
+      modifiers = 0,
+    ) => {
+      const point = await cell(id);
+      for (const type of ["mousePressed", "mouseReleased"])
+        await view.cdp("Input.dispatchMouseEvent", {
+          type,
+          button,
+          modifiers,
+          clickCount: 1,
+          ...point,
+        });
+    };
+    const bar = () =>
+      view.evaluate("document.querySelector('.table-actions').textContent");
+    await mouse("b");
+    await expect.poll(() => focusedRow(view)).toBe("b");
+    await view.cdp("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      ...(await cell("a")),
+    });
+    const styles = await view.evaluate<string[]>(
+      `["a", "b", "c"].map(id => {
+        const style = getComputedStyle(document.querySelector('[data-wbs-task="' + id + '"]').closest("tr"));
+        return style.backgroundColor + style.boxShadow;
+      })`,
+    );
+    expect(new Set(styles).size).toBe(3);
+
+    await mouse("b", "right");
+    await clickButton(view, "Make subtask");
+    await expect
+      .poll(() => outline(view))
+      .toEqual(["1 Preparation", "1.1 Review", "2 Publish"]);
+    await mouse("b", "right");
+    await clickButton(view, "Move up one level");
+    await expect
+      .poll(() => outline(view))
+      .toEqual(["1 Preparation", "2 Review", "3 Publish"]);
+
+    for (const order of [
+      ["1 Preparation", "2 Publish", "3 Review"],
+      ["1 Publish", "2 Preparation", "3 Review"],
+    ]) {
+      await mouse("c", "right");
+      await clickButton(view, "Reorder up");
+      await expect.poll(() => outline(view)).toEqual(order);
+    }
+    await view.click('[data-wbs-task="b"]', { clickCount: 2 });
+    await view.type("Final review");
+    await view.press("Enter");
+    await mouse("a");
+    await view.click(".table-actions button");
+    await view.type("Clicked task");
+    // 表の外をクリックしても、入力した名前を確定する。
+    await view.click("#plan-title");
+    await expect
+      .poll(() => outline(view))
+      .toEqual([
+        "1 Publish",
+        "2 Preparation",
+        "3 Clicked task",
+        "4 Final review",
+      ]);
+    for (let count = 0; count < 4; count++) await clickButton(view, "Undo");
+    await expect
+      .poll(() => outline(view))
+      .toEqual(["1 Preparation", "2 Review", "3 Publish"]);
+    await mouse("b");
+
+    await view.evaluate(
+      "document.querySelector('.table-help summary').focus()",
+    );
+    expect(await bar()).toContain("“Review” selected");
+    expect(
+      await view.evaluate("document.querySelectorAll('.selected-task').length"),
+    ).toBe(1);
+    await view.press("Enter");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          "document.querySelector('.table-help dl').checkVisibility()",
+        ),
+      )
+      .toBe(true);
+
+    // 8 は CDP の Shift、4 は Meta を表す。
+    await mouse("a", "left", 8);
+    await expect.poll(bar).toContain("2 selected");
+    expect(await bar()).toContain("only automatic, unfinished tasks");
+    await mouse("a", "left", 4);
+    await mouse("c", "left", 4);
+    await expect.poll(bar).toContain("2 selected");
+    expect(await bar()).not.toContain("only automatic, unfinished tasks");
+  });
+}, 20_000);
+
+test("SYN-3: 追加したタスクが issue になっても、選択と次の追加位置を保つ", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await view.evaluate(`(() => {
+      const mode = document.querySelector('select:has(option[value=automatic])');
+      mode.value = "automatic";
+      mode.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await focusRow(view, "a");
+    await view.press("Enter");
+    await view.type("New task");
+    await view.press("Enter");
+    await view.type("Second");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"), {
+        timeout: 8000,
+      })
+      .toContain("Issue creation could not be confirmed");
+    await view.evaluate("window.issueSearchVisible = true");
+    await clickButton(view, "Retry applying changes");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("window.wbsWrites"), { timeout: 8000 })
+      .toContain("add:new");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"), {
+        timeout: 8000,
+      })
+      .toContain("No pending changes");
+    expect(
+      await view.evaluate(
+        "document.querySelector('.table-actions').textContent",
+      ),
+    ).toContain("“New task” selected");
+    await view.evaluate("document.querySelector('.task-name-input').focus()");
+    await view.press("Enter");
+    await view.press("Escape");
+    await expect
+      .poll(() => outline(view))
+      .toEqual([
+        "1 Preparation",
+        "2 New task",
+        "3 Second",
+        "4 Review",
+        "5 Publish",
+      ]);
+  });
+}, 30_000);
 
 test("WBS-1、WBS-4、SYN-2: 表の編集と履歴を復元し、確認後に子タスクごと計画から外す", async () => {
   await withApp(async (view, url) => {
@@ -1101,14 +1449,14 @@ test("WBS-1、WBS-4、SYN-2: 表の編集と履歴を復元し、確認後に子
         ),
       )
       .toBe("1.1");
-    await clickButton(view, "Prepare release");
-    await clickButton(view, "Remove from project");
+    await taskKey(view, "a", "Delete");
     await expect
       .poll(() => view.evaluate("document.body.textContent"))
       .toContain("and 1 child tasks");
-    await view.evaluate(
-      '[...document.querySelectorAll("button")].filter(button => button.textContent.trim() === "Remove from project").at(-1).click()',
+    expect(await view.evaluate("document.body.textContent")).toContain(
+      "Not applied to GitHub yet",
     );
+    await clickButton(view, "Remove from project");
     await clickButton(view, "Review changes");
     expect(await view.evaluate("window.wbsWrites")).toEqual([]);
     await clickButton(view, "Apply to GitHub");
@@ -1165,6 +1513,9 @@ test("EDT-1、UX-3: キーボードで複数選択し、パレットからコピ
       task.dispatchEvent(new KeyboardEvent("keydown", {key: "k", ctrlKey: true, bubbles: true}));
     })()`);
     await clickButton(view, "Copy selected tasks");
+    await view.evaluate(
+      `document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {key: "k", ctrlKey: true, bubbles: true}))`,
+    );
     await clickButton(view, "Paste tasks");
     await expect
       .poll(() =>
@@ -1193,15 +1544,13 @@ test("UX-4: 模擬 Project を開き、500 タスクと 1,000 タスクの日程
       );
       await connect(view, "fixture-schedule");
       await clickButton(view, "Open project");
-      await clickButton(view, "Edit WBS");
+      await waitForRows(view);
       expect(
         await view.evaluate(
           'document.querySelector(".table-pane").getAttribute("aria-rowcount")',
         ),
       ).toBe(String(count + 1));
-      await view.evaluate(
-        'document.querySelector("[data-wbs-task=b]").click()',
-      );
+      await openDetails(view, "Review");
       const times: number[] = [];
       for (const duration of ["2", "3", "4", "5", "6"]) {
         await setInput(
@@ -1246,7 +1595,7 @@ test("EDT-1: 選択した自動タスクの期間を一括変更し、まとめ�
     await load(view, new URL("/mock?schedule&gantt", url));
     await connect(view, "fixture-schedule");
     await clickButton(view, "Open project");
-    await clickButton(view, "Edit WBS");
+    await waitForRows(view);
     await view.evaluate(`(() => {
       const task = document.querySelector("[data-wbs-task=b]");
       task.focus();
@@ -1499,7 +1848,7 @@ test("UX-5: 閲覧権限を確認したキャッシュを先に表示し、最�
     })`);
     await connect(view, "fixture-wbs");
     await clickButton(view, "Open project");
-    await clickButton(view, "Edit WBS");
+    await waitForRows(view);
     await expect
       .poll(() =>
         view.evaluate(`new Promise(resolve => {
@@ -1538,9 +1887,11 @@ test("UX-5: 閲覧権限を確認したキャッシュを先に表示し、最�
     expect(await view.evaluate("document.body.textContent")).toContain(
       "Preparation",
     );
-    expect(await view.evaluate("document.body.textContent")).not.toContain(
-      "Edit WBS",
-    );
+    expect(
+      await view.evaluate(
+        "document.querySelectorAll('[data-wbs-task]').length",
+      ),
+    ).toBe(0);
     const checked: string[][] = await view.evaluate("window.cacheChecks");
     expect(checked.map((batch) => batch.length)).toEqual([
       100, 100, 100, 100, 100,
@@ -1556,7 +1907,7 @@ test("UX-5: 閲覧権限を確認したキャッシュを先に表示し、最�
       await cachedDuration(),
     );
     await view.evaluate("window.releaseProjectItems()");
-    await clickButton(view, "Edit WBS");
+    await waitForRows(view);
     expect(await view.evaluate("document.body.textContent")).toContain(
       "Updated on GitHub",
     );
@@ -1574,7 +1925,7 @@ test("UX-5: 閲覧権限を確認したキャッシュを先に表示し、最�
       "Loading project",
     );
     await view.evaluate("window.releaseProjectItems()");
-    await clickButton(view, "Edit WBS");
+    await waitForRows(view);
   });
 }, 20_000);
 
@@ -1750,7 +2101,7 @@ test("CAL-1、SCH-1、DEP-1、DEP-2: 稼働日とラグを表に反映し、確�
       )
       .toBe(true);
 
-    await clickButton(view, "Edit WBS");
+    await waitForRows(view);
     await setInput(view, 'input[aria-label="Review · Predecessors"]', "1FS+1d");
     await expect
       .poll(() =>
@@ -1860,7 +2211,7 @@ test("GNT-1: バーの移動、期間変更、依存のドラッグが表に反�
     await load(view, new URL("/mock?schedule&gantt", url));
     await connect(view, "fixture-schedule");
     await clickButton(view, "Open project");
-    await clickButton(view, "Edit WBS");
+    await waitForRows(view);
     const bar = '[data-task="b"][data-gesture="move"]';
     const readFinish = () =>
       view.evaluate(
@@ -1929,9 +2280,7 @@ test("TRK-1〜3、EDT-3: 仮の終了日から詳細へ移動し、実績と担�
     await setInput(view, '.schedule-issues input[name="b"]', "2027-01-12");
     await clickButton(view, "Confirm provisional finish dates");
 
-    await view.evaluate(
-      `document.querySelector('button[aria-label="Task details · Preparation"]').click()`,
-    );
+    await openDetails(view, "Preparation");
     await expect
       .poll(() =>
         view.evaluate(
@@ -1977,7 +2326,7 @@ test("TRK-1〜3、EDT-3: 仮の終了日から詳細へ移動し、実績と担�
           "document.querySelector('.wbs-toolbar [role=status]')?.textContent ?? ''",
         ),
       )
-      .toBe("");
+      .toBe("No pending changes.");
     await clickButton(view, "Reopen task");
     await clickButton(view, "Review changes");
     await clickButton(view, "Apply to GitHub");
@@ -1995,7 +2344,7 @@ test("TRK-1〜3、EDT-3: 仮の終了日から詳細へ移動し、実績と担�
           "document.querySelector('.wbs-toolbar [role=status]')?.textContent ?? ''",
         ),
       )
-      .toBe("");
+      .toBe("No pending changes.");
     await view.evaluate("window.cancelPublish()");
     await expect
       .poll(() =>
@@ -2032,8 +2381,8 @@ test("SCH-3、SCH-5、CPM-1、EDT-3: 逆算と最遅配置を選び、休日の�
         direction: "from-finish",
         date: "2027-01-17",
       });
-    await clickButton(view, "Edit WBS");
-    await view.evaluate("document.querySelector('[data-wbs-task=c]').click()");
+    await waitForRows(view);
+    await openDetails(view, "Publish");
     await select("schedulingMode", "alap");
     await clickButton(view, "Update schedule");
     const startOf = (id: string) =>
@@ -2042,7 +2391,7 @@ test("SCH-3、SCH-5、CPM-1、EDT-3: 逆算と最遅配置を選び、休日の�
       );
     await expect.poll(() => startOf("c")).toBe("2027-01-15");
 
-    await view.evaluate("document.querySelector('[data-wbs-task=b]').click()");
+    await openDetails(view, "Review");
     await select("fixedDate", "fixedStart");
     await setInput(
       view,

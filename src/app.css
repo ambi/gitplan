@@ -491,6 +491,7 @@ main {
 }
 .task-row {
   position: absolute;
+  grid-template-rows: 100%;
   height: var(--row-height);
   width: 100%;
 }
@@ -634,7 +635,7 @@ main {
 }
 
 .wbs-toolbar,
-.wbs-editor,
+.table-actions,
 .wbs-panel {
   margin: 0 1.25rem 0.75rem;
 }
@@ -648,10 +649,6 @@ main {
 
 .plan .wbs-actions p {
   margin: 0;
-}
-
-.plan .wbs-editor > p {
-  margin: 0.5rem 0;
 }
 
 .wbs-panel {
@@ -785,6 +782,101 @@ main {
 }
 .detailed-task {
   background: #e8f6ee;
+}
+.task-row.selected-task,
+.task-row.selected-task:hover {
+  background: #cfe6fb;
+  box-shadow: inset 4px 0 #1c5f9e;
+}
+.selected-task .task-edit {
+  background: transparent;
+}
+.task-row .task-name-input {
+  width: 100%;
+  min-width: 0;
+  padding: 2px 6px;
+}
+.task-row :is(.task-name-input, .task-edit, .predecessor-input) {
+  min-height: 30px;
+}
+.task-row :focus-visible {
+  outline-offset: -2px;
+}
+.selection-label {
+  max-width: 24rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.table-actions-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-inline-start: auto;
+}
+.plan .table-actions > p {
+  margin-top: 4px;
+  font-size: 0.8125rem;
+}
+.plan kbd {
+  color: var(--muted);
+  font: inherit;
+  font-weight: 400;
+}
+.table-actions button kbd {
+  margin-inline-start: 0.5em;
+}
+.table-help .plan-export-options {
+  inset-inline: auto 0;
+  width: min(24rem, 90vw);
+  padding: 12px;
+}
+.table-help dl {
+  margin: 0;
+  display: grid;
+  gap: 4px;
+}
+.table-help dl > div {
+  display: grid;
+  grid-template-columns: 11rem 1fr;
+}
+.table-help dd {
+  margin: 0;
+}
+.focus-marker {
+  position: absolute;
+  outline: 0;
+}
+.task-menu {
+  position: fixed;
+  z-index: 10;
+  display: grid;
+  min-width: 15rem;
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  box-shadow: 0 8px 24px #163b2630;
+}
+.task-menu > * {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-color: transparent;
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: none;
+}
+.task-menu > :focus-visible {
+  outline-offset: -2px;
+}
+.task-menu > :disabled {
+  cursor: default;
 }
 .task-details dl {
   display: grid;
