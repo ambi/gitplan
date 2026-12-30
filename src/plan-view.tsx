@@ -20,6 +20,7 @@ import { CommandPalette } from "./command-palette";
 import { type Language, messages } from "./messages";
 import { PlanExport } from "./plan-export";
 import { isoDate } from "./dates";
+import { settingsLocation } from "./github";
 import {
   orderTasks,
   hasScheduleFields,
@@ -111,6 +112,8 @@ export function PlanView({
   const [columnsOpen, setColumnsOpen] = useState(false);
   const [exportKind, setExportKind] = useState<"print" | "svg">();
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const calendarWasOpen = useRef(false);
+  const calendarButton = useRef<HTMLButtonElement>(null);
   const [calendarPreview, setCalendarPreview] =
     useState<Pick<PlanSettings, "calendar" | "anchor">>();
   const [scheduleNotice, setScheduleNotice] = useState<string>();
@@ -185,6 +188,19 @@ export function PlanView({
   const addAfter = findTask(entry?.after)?.id;
   const scheduleEditable = hasScheduleFields(plan.scheduleFields);
   const detailTask = findTask(detailId);
+
+  const sharedFile = settingsLocation(plan);
+
+  useLayoutEffect(() => {
+    // Saving or canceling removes the button that had focus.
+    if (
+      calendarWasOpen.current &&
+      !calendarOpen &&
+      (!document.activeElement || document.activeElement === document.body)
+    )
+      calendarButton.current?.focus();
+    calendarWasOpen.current = calendarOpen;
+  }, [calendarOpen]);
 
   function closeCalendar() {
     setCalendarOpen(false);
@@ -1144,6 +1160,7 @@ export function PlanView({
   ];
   const applyStatus = () => {
     const count = wbs.changes.length;
+    if (wbs.savingSettings) return scheduleText.savingCalendar;
     if (wbs.applying) return editText.remaining(count);
     const pending = count ? editText.pending(count) : editText.noChanges;
     if (wbs.draft.conflicts.length)
@@ -1165,6 +1182,7 @@ export function PlanView({
     <section
       className={plan.settings ? "plan has-schedule" : "plan"}
       aria-labelledby="plan-title"
+      data-busy={wbs.applying || undefined}
       onKeyDown={(event) => {
         if (!(event.metaKey || event.ctrlKey) || paletteOpen) return;
         const key = event.key.toLowerCase();
@@ -1201,7 +1219,7 @@ export function PlanView({
               run: wbs.review,
             },
             {
-              name: scheduleText.calendar,
+              name: scheduleText.settings,
               disabled: disabled || !plan.settings,
               run: () => setCalendarOpen(true),
             },
@@ -1230,10 +1248,14 @@ export function PlanView({
           </h2>
           <p className="secondary">{text.taskCount(planRows.length)}</p>
           {cached && <p role="status">{text.cachedPlan}</p>}
-          {plan.settings && (
-            <p className="secondary">
-              {text.setupShared(plan.settings.repository)}
-            </p>
+          {sharedFile && (
+            <details className="shared-settings">
+              <summary>{text.setupShared(sharedFile.repository)}</summary>
+              <p className="settings-note">{text.setupSharedScope}</p>
+              <a href={sharedFile.url} target="_blank" rel="noreferrer">
+                {text.setupSharedFile}
+              </a>
+            </details>
           )}
           {setupSaved && <p role="status">{text.setupSuccess}</p>}
           {!plan.settings && plan.canInitialize && (
@@ -1343,10 +1365,15 @@ export function PlanView({
           {wbs.editable && (
             <button
               type="button"
-              disabled={wbs.applying || wbs.reviewing || calendarOpen}
-              onClick={() => setCalendarOpen(true)}
+              ref={calendarButton}
+              disabled={wbs.applying || applyDialogOpen}
+              aria-expanded={calendarOpen}
+              aria-controls={calendarOpen ? "plan-settings" : undefined}
+              onClick={() =>
+                calendarOpen ? closeCalendar() : setCalendarOpen(true)
+              }
             >
-              {scheduleText.calendar}
+              {scheduleText.settings}
             </button>
           )}
           {!config?.anchor.date && (
@@ -1358,7 +1385,9 @@ export function PlanView({
         <CalendarEditor
           plan={plan}
           language={language}
+          id="plan-settings"
           disabled={wbs.applying || wbs.rateBlocked}
+          saving={wbs.savingSettings}
           onPreview={setCalendarPreview}
           onSave={(value, original) =>
             wbs.saveCalendar(value.calendar, value.anchor, original)
@@ -1402,9 +1431,12 @@ export function PlanView({
               {applyStatus()}
             </p>
           )}
-          {wbs.applying && !applyDialogOpen && wbs.changes.length > 0 && (
-            <p className="secondary">{editText.discardAfterApply}</p>
-          )}
+          {wbs.applying &&
+            !wbs.savingSettings &&
+            !applyDialogOpen &&
+            wbs.changes.length > 0 && (
+              <p className="secondary">{editText.discardAfterApply}</p>
+            )}
         </div>
       )}
       <WbsPanel wbs={wbs} language={language} />

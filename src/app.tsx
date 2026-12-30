@@ -365,6 +365,7 @@ export function App() {
   return (
     <main
       className={screen === "plan" ? "workspace" : "setup"}
+      data-busy={pending || undefined}
       onKeyDown={(event) => {
         if (
           screen === "plan" &&

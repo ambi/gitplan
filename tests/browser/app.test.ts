@@ -180,6 +180,7 @@ const fixture = `
         if (branchError) return branchError;
         if (expectedHeadOid !== "head" || fileChanges.additions[0].path !== settingsPath)
           throw new Error("Unexpected calendar commit target");
+        await window.calendarGate;
         schedulingSettings = JSON.parse(atob(fileChanges.additions[0].contents));
         window.scheduleWrites.push(["calendar", schedulingSettings]);
         return response({ createCommitOnBranch: { commit: { oid: "saved" } } });
@@ -2271,8 +2272,17 @@ async function setInput(view: Bun.WebView, selector: string, value: string) {
   })()`);
 }
 
+async function chooseDirection(
+  view: Bun.WebView,
+  direction: "from-start" | "from-finish",
+) {
+  await view.evaluate(
+    `document.querySelector('input[name="scheduleDirection"][value="${direction}"]').click()`,
+  );
+}
+
 async function setCalendar(view: Bun.WebView) {
-  await clickButton(view, "Work calendar");
+  await clickButton(view, "Plan settings");
   await setInput(view, '.schedule-editor input[type="date"]', "2027-01-08");
   await view.evaluate(`(() => {
     const select = document.querySelector(".schedule-editor select[name=holidayYear]");
@@ -2297,7 +2307,7 @@ test("CAL-1、SCH-1、DEP-1、DEP-2: 稼働日とラグを表に反映し、確�
         ),
       )
       .toBe(true);
-    await clickButton(view, "Save calendar to GitHub");
+    await clickButton(view, "Save settings to GitHub");
     await expect
       .poll(() =>
         view.evaluate(
@@ -2564,22 +2574,109 @@ test("TRK-1〜3、EDT-3: 仮の終了日から詳細へ移動し、実績と担�
   });
 }, 30_000);
 
+test("PLN-3、CAL-1: 設定の影響範囲と保存先を示し、保存中だけ待機カーソルにする", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule", url));
+    await connect(view, "fixture-scope");
+    await clickButton(view, "Open project");
+    await waitForRows(view);
+
+    await view.evaluate(
+      'document.querySelector(".shared-settings summary").click()',
+    );
+    const shared = await view.evaluate(
+      'document.querySelector(".shared-settings").innerText',
+    );
+    expect(shared).toContain("Shared settings · octo/plan");
+    expect(shared).toContain("everyone who opens this project in GitPlan");
+    const file =
+      "https://github.com/octo/plan/blob/HEAD/.gitplan/project/plan.json";
+    expect(
+      await view.evaluate('document.querySelector(".shared-settings a").href'),
+    ).toBe(file);
+
+    const entry = `[...document.querySelectorAll("button")].find(button => button.textContent === "Plan settings")`;
+    const entryState = () =>
+      view.evaluate(`(() => {
+        const button = ${entry};
+        return {
+          open: button.getAttribute("aria-expanded"),
+          disabled: button.disabled,
+          cursor: getComputedStyle(button).cursor,
+        };
+      })()`);
+    await clickButton(view, "Plan settings");
+    await expect
+      .poll(entryState)
+      .toEqual({ open: "true", disabled: false, cursor: "pointer" });
+    const editor = () =>
+      view.evaluate('document.querySelector(".schedule-editor").innerText');
+    expect(await editor()).toContain("everyone who opens this project");
+    expect(
+      await view.evaluate('document.querySelector(".schedule-editor a").href'),
+    ).toBe(file);
+    // Save is unavailable until preview, but nothing is running.
+    expect(
+      await view.evaluate(`(() => {
+        const save = [...document.querySelectorAll(".schedule-editor button")].find(button => button.textContent === "Save settings to GitHub");
+        return [save.disabled, getComputedStyle(save).cursor];
+      })()`),
+    ).toEqual([true, "default"]);
+
+    await setInput(view, '.schedule-editor input[type="date"]', "2027-01-08");
+    await clickButton(view, "Preview schedule");
+    await expect.poll(editor).toContain("Nothing has been saved to GitHub yet");
+    expect(await view.evaluate("window.scheduleWrites")).toEqual([]);
+    await view.evaluate(`(() => {
+      const gate = Promise.withResolvers();
+      window.calendarGate = gate.promise;
+      window.releaseCalendar = gate.resolve;
+    })()`);
+    await clickButton(view, "Save settings to GitHub");
+    await expect.poll(editor).toContain("Saving to GitHub…");
+    await expect
+      .poll(entryState)
+      .toEqual({ open: "true", disabled: true, cursor: "wait" });
+    await view.evaluate("window.releaseCalendar()");
+    await expect
+      .poll(entryState)
+      .toEqual({ open: "false", disabled: false, cursor: "pointer" });
+    expect(await view.evaluate(`document.activeElement === ${entry}`)).toBe(
+      true,
+    );
+
+    // Closing without saving drops the preview and returns to the entry.
+    await clickButton(view, "Plan settings");
+    await chooseDirection(view, "from-finish");
+    expect(
+      await view.evaluate(
+        "document.querySelector('.schedule-editor input[type=\"date\"]').value",
+      ),
+    ).toBe("");
+    await clickButton(view, "Cancel");
+    await expect
+      .poll(() => view.evaluate(`document.activeElement === ${entry}`))
+      .toBe(true);
+    expect(await view.evaluate("window.scheduleWrites.length")).toBe(1);
+  });
+}, 20_000);
+
 test("SCH-3、SCH-5、CPM-1、EDT-3: 逆算と最遅配置を選び、休日の固定日と依存の矛盾を確認する", async () => {
   await withApp(async (view, url) => {
     await load(view, new URL("/mock?schedule", url));
     await connect(view, "fixture-reverse");
     await clickButton(view, "Open project");
-    await clickButton(view, "Work calendar");
+    await clickButton(view, "Plan settings");
     const select = (name: string, value: string) =>
       view.evaluate(`(() => {
       const select = document.querySelector('select[name="${name}"]');
       select.value = ${JSON.stringify(value)};
       select.dispatchEvent(new Event("change", { bubbles: true }));
     })()`);
-    await select("scheduleDirection", "from-finish");
+    await chooseDirection(view, "from-finish");
     await setInput(view, '.schedule-editor input[type="date"]', "2027-01-17");
     await clickButton(view, "Preview schedule");
-    await clickButton(view, "Save calendar to GitHub");
+    await clickButton(view, "Save settings to GitHub");
     await expect
       .poll(() => view.evaluate("window.scheduleWrites[0]?.[1].anchor"))
       .toEqual({

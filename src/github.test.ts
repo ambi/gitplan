@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { createGitHubStore } from "./github";
+import { createGitHubStore, settingsLocation } from "./github";
+import type { PlanSettings } from "./plan";
 
 const project = { id: "P1", title: "Release", number: 1 };
 const endPage = { hasNextPage: false, endCursor: null };
@@ -223,6 +224,24 @@ test("PLN-2: 確認後に必要なフィールドが増えたら書き込み前�
     kind: "setupChanged",
   });
   expect(writes).toEqual([]);
+});
+
+test("PLN-3: Project の ID に記号があっても、保存先の設定ファイルを指す", () => {
+  const config: PlanSettings = {
+    version: 1,
+    projectId: "P/1=",
+    defaultRepository: "org/repo",
+    calendar: { weekdays: [1], holidays: [], workingDays: [] },
+    anchor: { direction: "from-start", date: null },
+  };
+  const settings = { repository: "org/settings", config };
+  expect(
+    settingsLocation({ project: { ...project, id: "P/1=" }, settings }),
+  ).toEqual({
+    repository: "org/settings",
+    path: ".gitplan/P%2F1%3D/plan.json",
+    url: "https://github.com/org/settings/blob/HEAD/.gitplan/P%252F1%253D/plan.json",
+  });
 });
 
 test("旧形式の共有設定は Start date と Target date で開く", async () => {

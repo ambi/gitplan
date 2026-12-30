@@ -254,6 +254,22 @@ function settingsPath(project: Project) {
   return `.gitplan/${encodeURIComponent(project.id)}/plan.json`;
 }
 
+export function settingsLocation({
+  project,
+  settings,
+}: Pick<Plan, "project" | "settings">) {
+  if (!settings) return undefined;
+  const { repository } = settings;
+  const path = settingsPath(project);
+  // The path contains an escaped project ID, so its percent signs need escaping.
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  return {
+    repository,
+    path,
+    url: `https://github.com/${repository}/blob/HEAD/${encoded}`,
+  };
+}
+
 function linkedRepository(readme: string, path: string) {
   const lines = readme
     .split(/\r?\n/)
