@@ -16,6 +16,8 @@ export type Edit =
       patch: Partial<Pick<Task, ScheduleProperty>>;
     }
   | { kind: "add"; task: Task; after?: string }
+  | { kind: "paste"; tasks: Task[]; after?: string }
+  | { kind: "bulkDuration"; ids: ReadonlySet<string>; duration: number }
   | { kind: "rename"; id: string; title: string }
   | { kind: "up" | "down" | "indent" | "outdent" | "remove"; id: string }
   | {
@@ -43,11 +45,28 @@ export function descendants(tasks: readonly Task[], id: string) {
 }
 
 export function editTasks(tasks: Task[], edit: Edit): Task[] {
-  if (edit.kind === "add") {
+  if (edit.kind === "add" || edit.kind === "paste") {
     const at = edit.after
       ? tasks.findIndex(({ id }) => id === edit.after)
       : tasks.length - 1;
-    return [...tasks.slice(0, at + 1), edit.task, ...tasks.slice(at + 1)];
+    const added = edit.kind === "add" ? [edit.task] : edit.tasks;
+    return [...tasks.slice(0, at + 1), ...added, ...tasks.slice(at + 1)];
+  }
+  if (edit.kind === "bulkDuration") {
+    if (!Number.isSafeInteger(edit.duration) || edit.duration < 1) return tasks;
+    const parents = new Set(tasks.map(({ parent }) => parent));
+    const changed = tasks.map((task) =>
+      edit.ids.has(task.id) &&
+      !task.status &&
+      !parents.has(task.id) &&
+      taskMode(task) !== "manual" &&
+      task.duration !== edit.duration
+        ? { ...task, duration: edit.duration }
+        : task,
+    );
+    return changed.some((task, index) => task !== tasks[index])
+      ? changed
+      : tasks;
   }
   if (edit.kind === "confirmFinishes") {
     return tasks.map((task) => {
@@ -118,6 +137,44 @@ export function editTasks(tasks: Task[], edit: Edit): Task[] {
   ];
 }
 
+export function copyTasks(
+  source: Task[],
+  identities: ReadonlyMap<string, string>,
+  repository: string,
+  parent?: string,
+): Task[] {
+  return source.map((task) => {
+    const id = identities.get(task.id);
+    if (!id) throw new Error("Missing copied task identity");
+    return {
+      id,
+      number: 0,
+      title: task.title,
+      repository,
+      parent: identities.get(task.parent ?? "") ?? parent,
+      blockedBy: task.blockedBy.flatMap((from) => {
+        const copy = identities.get(from);
+        return copy ? [copy] : [];
+      }),
+      dependencyDetails: task.dependencyDetails?.flatMap((dependency) => {
+        const from = identities.get(dependency.from);
+        return from ? [{ ...dependency, from }] : [];
+      }),
+      mode: task.mode,
+      duration: task.duration,
+      start: task.status ? undefined : task.start,
+      finish: task.status ? undefined : task.finish,
+      fixedStart: task.fixedStart,
+      fixedFinish: task.fixedFinish,
+      startNoEarlierThan: task.startNoEarlierThan,
+      startNoLaterThan: task.startNoLaterThan,
+      finishNoEarlierThan: task.finishNoEarlierThan,
+      finishNoLaterThan: task.finishNoLaterThan,
+      deadline: task.deadline,
+    };
+  });
+}
+
 export type Conflict = {
   key: string;
   kind:
@@ -137,7 +194,13 @@ export type Conflict = {
 
 type Creation = { repository: string };
 
+export type ApplyMode = "manual" | "automatic";
+
+export type ColumnLayout = { order: string[]; hidden: string[] };
+
 export type Draft = {
+  columnLayout?: ColumnLayout;
+  applyMode?: ApplyMode;
   base: Task[];
   tasks: Task[];
   past: Task[][];

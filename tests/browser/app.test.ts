@@ -9,10 +9,15 @@ const fixture = `
     return [day.getFullYear(), day.getMonth() + 1, day.getDate()]
       .map((n, i) => String(n).padStart(i === 0 ? 4 : 2, "0")).join("-");
   };
-  const project = { id: "project", title: "Release plan", number: 7 };
+  const scenario = new URL(location.href).searchParams;
+  const editableCount = Number(scenario.get("editableCount") || 0);
+  const project = {
+    id: editableCount ? "project-" + editableCount : "project",
+    title: "Release plan",
+    number: 7,
+  };
   const count = new URL(location.href).searchParams.has("large") ? 1000 : 101;
   const endPage = { hasNextPage: false, endCursor: null };
-  const scenario = new URL(location.href).searchParams;
   const setupScenario = scenario.has("setup");
   const scheduleScenario = scenario.has("schedule");
   const trackingScenario = scenario.has("tracking");
@@ -33,12 +38,23 @@ const fixture = `
       return schedule(callback, ms, ...args);
     };
   }
+  const freshItems = Promise.withResolvers();
+  window.releaseProjectItems = freshItems.resolve;
+  window.cacheChecks = [];
+  if (scenario.has("changedTitle")) issues[0].title = "Updated on GitHub";
   window.changeTitle = title => { issues[0].title = title; };
   const repo = { nameWithOwner: "octo/plan" };
   const node = issue => ({ __typename: "Issue", ...issue, repository: repo, parent: issue.parent ? { id: issue.parent } : null,
     blockedBy: { nodes: (issue.predecessors || []).map(id => ({ id, number: issues.find(issue => issue.id === id).number, repository: repo })) } });
   const response = data => Response.json({ data });
-  const settingsPath = ".gitplan/project/plan.json";
+  function validateCommitBranch(branch) {
+    if (branch.repositoryNameWithOwner !== "octo/plan" || branch.branchName !== "main" || "refName" in branch) {
+      return Response.json({ errors: [{
+        message: "Variable $input of type CreateCommitOnBranchInput! was provided invalid value for branch (either id or repositoryNameWithOwner,branchName must be passed)",
+      }] });
+    }
+  }
+  const settingsPath = ".gitplan/" + project.id + "/plan.json";
   let setupReadme = "Existing team notes";
   let settingsFile = null;
   let loseFieldResponse = true;
@@ -91,6 +107,19 @@ const fixture = `
       schedulingSettings.calendar.holidays = ["2027-01-11"];
     }
   }
+  if (editableCount) {
+    for (let index = 3; index < editableCount; index++) {
+      const id = "extra-" + index;
+      issues.push({
+        id,
+        number: index + 1,
+        title: "Task " + (index + 1),
+        schedule: { mode: { name: "asap" }, duration: { number: 1 } },
+        predecessors: [index === 3 ? "b" : "extra-" + (index - 1)],
+      });
+      membership.push(id);
+    }
+  }
   window.setupWrites = [];
   window.requests = [];
   window.fetch = async (url, init) => {
@@ -119,15 +148,29 @@ const fixture = `
       if (query.includes("SettingsFile(")) return response({ repository: { object: {
         __typename: "Blob", isTruncated: false, text: JSON.stringify(schedulingSettings),
       } } });
-      if (query.includes("ProjectItems(")) return response({ node: { items: {
-        nodes: membership.map(id => {
-          const issue = issues.find(issue => issue.id === id);
-          return { type: "ISSUE", id: "item-" + id, content: node(issue), ...issue.schedule };
-        }),
-        pageInfo: endPage,
-      } } });
+      if (query.includes("CachedIssueAccess(")) {
+        window.cacheChecks.push(variables.ids);
+        return response({
+          viewer: { id: "test-account" },
+          nodes: variables.ids.map(id => scenario.has("revokedIssue") && id === "a" ? null : { id }),
+        });
+      }
+      if (query.includes("ProjectItems(")) {
+        if (scenario.has("slowPlan")) await freshItems.promise;
+        const from = Number(variables.after || 0);
+        const to = Math.min(from + 100, membership.length);
+        return response({ node: { items: {
+          nodes: membership.slice(from, to).map(id => {
+            const issue = issues.find(issue => issue.id === id);
+            return { type: "ISSUE", id: "item-" + id, content: node(issue), ...issue.schedule };
+          }),
+          pageInfo: { hasNextPage: to < membership.length, endCursor: String(to) },
+        } } });
+      }
       if (scheduleScenario && query.includes("SavePlanSettings(")) {
-        const { expectedHeadOid, fileChanges } = variables.input;
+        const { branch, expectedHeadOid, fileChanges } = variables.input;
+        const branchError = validateCommitBranch(branch);
+        if (branchError) return branchError;
         if (expectedHeadOid !== "head" || fileChanges.additions[0].path !== settingsPath)
           throw new Error("Unexpected calendar commit target");
         schedulingSettings = JSON.parse(atob(fileChanges.additions[0].contents));
@@ -258,8 +301,9 @@ const fixture = `
       }
       if (query.includes("SavePlanSettings(")) {
         const { branch, expectedHeadOid, fileChanges } = variables.input;
-        if (settingsFile || branch.repositoryNameWithOwner !== "octo/plan" ||
-            branch.refName !== "refs/heads/main" || expectedHeadOid !== "original" ||
+        const branchError = validateCommitBranch(branch);
+        if (branchError) return branchError;
+        if (settingsFile || expectedHeadOid !== "original" ||
             fileChanges.additions[0].path !== settingsPath) {
           throw new Error("The commit must target the branch and head read in the preceding query");
         }
@@ -760,7 +804,7 @@ test("WBS-1、WBS-4、SYN-2: 表の編集と履歴を復元し、確認後に子
     await expect
       .poll(() =>
         view.evaluate(`new Promise(resolve => {
-      const request = indexedDB.open("gitplan", 1);
+      const request = indexedDB.open("gitplan");
       request.onsuccess = () => {
         const db = request.result;
         const get = db.transaction("wbs").objectStore("wbs").get('["test-account","project"]');
@@ -838,6 +882,364 @@ test("SYN-1、SYN-3: 反映直前に競合を検出し、作成済みか分か�
   });
 }, 20_000);
 
+test("EDT-1、UX-3: キーボードで複数選択し、パレットからコピーして貼り付ける", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await view.evaluate(`(() => {
+      const task = document.querySelector("[data-wbs-task=a]");
+      task.focus();
+      task.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowDown", shiftKey: true, bubbles: true}));
+      task.dispatchEvent(new KeyboardEvent("keydown", {key: "k", ctrlKey: true, bubbles: true}));
+    })()`);
+    await clickButton(view, "Copy selected tasks");
+    await clickButton(view, "Paste tasks");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector(".table-pane").getAttribute("aria-rowcount")',
+        ),
+      )
+      .toBe("6");
+    await clickButton(view, "Undo");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector(".table-pane").getAttribute("aria-rowcount")',
+        ),
+      )
+      .toBe("4");
+  });
+}, 15_000);
+
+test("UX-4: 模擬 Project を開き、500 タスクと 1,000 タスクの日程を編集できる", async () => {
+  await withApp(async (view, url) => {
+    for (const count of [500, 1000]) {
+      await load(
+        view,
+        new URL(`/mock?schedule&gantt&editableCount=${count}`, url),
+      );
+      await connect(view, "fixture-schedule");
+      await clickButton(view, "Open project");
+      await clickButton(view, "Edit WBS");
+      expect(
+        await view.evaluate(
+          'document.querySelector(".table-pane").getAttribute("aria-rowcount")',
+        ),
+      ).toBe(String(count + 1));
+      await view.evaluate(
+        'document.querySelector("[data-wbs-task=b]").click()',
+      );
+      const times: number[] = [];
+      for (const duration of ["2", "3", "4", "5", "6"]) {
+        await setInput(
+          view,
+          '.task-schedule-editor input[type="number"]',
+          duration,
+        );
+        const elapsed = await view.evaluate<number>(`new Promise(resolve => {
+          const start = performance.now();
+          document.querySelector(".task-schedule-editor").requestSubmit();
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now() - start)));
+        })`);
+        times.push(elapsed);
+        await expect
+          .poll(() =>
+            view.evaluate(
+              'document.querySelector(`[data-wbs-task="b"]`).closest("tr").querySelector(`[data-column="finish"]`).textContent',
+            ),
+          )
+          .toBe(
+            {
+              "2": "2027-01-12",
+              "3": "2027-01-13",
+              "4": "2027-01-14",
+              "5": "2027-01-15",
+              "6": "2027-01-18",
+            }[duration],
+          );
+      }
+      console.info("期間の確定から再計算と描画の後まで", {
+        count,
+        times,
+        maximum: Math.max(...times),
+      });
+      if (count === 500) expect(Math.max(...times)).toBeLessThanOrEqual(100);
+    }
+  });
+}, 20_000);
+
+test("EDT-1: 選択した自動タスクの期間を一括変更し、まとめて取り消す", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&gantt", url));
+    await connect(view, "fixture-schedule");
+    await clickButton(view, "Open project");
+    await clickButton(view, "Edit WBS");
+    await view.evaluate(`(() => {
+      const task = document.querySelector("[data-wbs-task=b]");
+      task.focus();
+      task.dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowDown", shiftKey: true, bubbles: true}));
+    })()`);
+    await clickButton(view, "Change duration for selected tasks");
+    await setInput(view, 'input[name="duration"]', "3");
+    await clickButton(view, "Apply to selected tasks");
+    const finishes = () =>
+      view.evaluate(`["a", "b", "c"].map(id =>
+        document.querySelector('[data-wbs-task="' + id + '"]').closest("tr")
+          .querySelector('[data-column="finish"]').textContent)`);
+    await expect
+      .poll(finishes)
+      .toEqual(["2027-01-08", "2027-01-13", "2027-01-13"]);
+    await clickButton(view, "Undo");
+    await expect
+      .poll(finishes)
+      .toEqual(["2027-01-08", "2027-01-08", "2027-01-08"]);
+  });
+}, 15_000);
+
+test("EXP-1: 表とガントチャートを印刷用に描画し、SVG を保存できる", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&gantt", url));
+    await connect(view, "fixture-schedule");
+    await clickButton(view, "Open project");
+    await view.evaluate(`(() => { window.print = () => {
+      window.printedPlan = document.querySelector(".plan-print").textContent;
+    }; })()`);
+    await clickButton(view, "Print / PDF");
+    await expect
+      .poll(() => view.evaluate("window.printedPlan"))
+      .toContain("Preparation");
+    const pdf = (await view.cdp("Page.printToPDF", {
+      printBackground: true,
+    })) as { data: string };
+    expect(atob(pdf.data).startsWith("%PDF-")).toBe(true);
+    await view.evaluate('window.dispatchEvent(new Event("afterprint"))');
+    await view.evaluate(`(() => {
+      URL.createObjectURL = (blob) => {
+        window.exportedPlan = blob.text();
+        return "blob:fixture";
+      };
+      HTMLAnchorElement.prototype.click = function () {
+        window.exportedFilename = this.download;
+      };
+    })()`);
+    await clickButton(view, "Download SVG");
+    expect(await view.evaluate("window.exportedFilename")).toBe(
+      "Release plan.svg",
+    );
+    const svg = await view.evaluate<string>("window.exportedPlan");
+    expect(svg).toContain("Publish");
+    expect(svg).toContain('fill="#137b68"');
+  });
+}, 15_000);
+
+test("EDT-2: 表示列と並び順を計画を開き直しても復元する", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await clickButton(view, "Table columns");
+    await view.evaluate(
+      'document.querySelector(`[aria-label="Move Planned Finish up"]`).click()',
+    );
+    await view.evaluate(`[...document.querySelectorAll("label")].find(
+      label => label.textContent.trim() === "WBS" && label.querySelector("input")
+    ).querySelector("input").click()`);
+    const columns = () =>
+      view.evaluate(
+        '[...document.querySelectorAll(".table-header th")].map(th => th.textContent)',
+      );
+    await expect
+      .poll(columns)
+      .toEqual([
+        "Tasks",
+        "Planned Finish",
+        "Planned Start",
+        "Slack",
+        "%",
+        "Predecessors",
+      ]);
+    await openWbs(view, url);
+    await expect
+      .poll(columns)
+      .toEqual([
+        "Tasks",
+        "Planned Finish",
+        "Planned Start",
+        "Slack",
+        "%",
+        "Predecessors",
+      ]);
+  });
+}, 15_000);
+
+test("UX-5: 閲覧権限を確認したキャッシュを先に表示し、最新の計画に切り替える", async () => {
+  await withApp(async (view, url) => {
+    const fixtureUrl = "/mock?schedule&gantt&editableCount=500";
+    await load(view, new URL(fixtureUrl, url));
+    await view.evaluate(`new Promise((resolve, reject) => {
+      const request = indexedDB.open("gitplan", 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore("wbs").put({ applyMode: "manual" }, "migration-check");
+      };
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        request.result.close();
+        resolve(null);
+      };
+    })`);
+    await connect(view, "fixture-wbs");
+    await clickButton(view, "Open project");
+    await clickButton(view, "Edit WBS");
+    await expect
+      .poll(() =>
+        view.evaluate(`new Promise(resolve => {
+      const database = indexedDB.open("gitplan");
+      database.onsuccess = () => {
+        const store = database.result.transaction("plans").objectStore("plans");
+        const request = store.get('["test-account","project-500"]');
+        request.onsuccess = () => {
+          resolve(request.result?.tasks.get("a")?.title);
+          database.result.close();
+        };
+      };
+    })`),
+      )
+      .toBe("Preparation");
+
+    const previousDraft = await view.evaluate(`new Promise(resolve => {
+      const request = indexedDB.open("gitplan");
+      request.onsuccess = () => {
+        const database = request.result;
+        const read = database.transaction("wbs").objectStore("wbs").get("migration-check");
+        read.onsuccess = () => {
+          database.close();
+          resolve(read.result);
+        };
+      };
+    })`);
+    expect(previousDraft).toEqual({ applyMode: "manual" });
+
+    await load(view, new URL(fixtureUrl + "&slowPlan&changedTitle", url));
+    await connect(view, "fixture-wbs");
+    await clickButton(view, "Open project");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"))
+      .toContain("Showing the previous plan");
+    expect(await view.evaluate("document.body.textContent")).toContain(
+      "Preparation",
+    );
+    expect(await view.evaluate("document.body.textContent")).not.toContain(
+      "Edit WBS",
+    );
+    const checked: string[][] = await view.evaluate("window.cacheChecks");
+    expect(checked.map((batch) => batch.length)).toEqual([
+      100, 100, 100, 100, 100,
+    ]);
+    expect(checked[0].slice(0, 3)).toEqual(["a", "b", "c"]);
+    const cachedDuration = () =>
+      view.evaluate<number>(
+        'performance.getEntriesByName("gitplan:cached-project")[0]?.duration',
+      );
+    await expect.poll(cachedDuration).toBeLessThanOrEqual(1000);
+    console.info(
+      "500 タスクのキャッシュを表示するまで (ms)",
+      await cachedDuration(),
+    );
+    await view.evaluate("window.releaseProjectItems()");
+    await clickButton(view, "Edit WBS");
+    expect(await view.evaluate("document.body.textContent")).toContain(
+      "Updated on GitHub",
+    );
+
+    await load(view, new URL(fixtureUrl + "&slowPlan&revokedIssue", url));
+    await connect(view, "fixture-wbs");
+    await clickButton(view, "Open project");
+    await expect
+      .poll(() => view.evaluate("window.cacheChecks.flat().length"))
+      .toBe(500);
+    expect(await view.evaluate("document.body.textContent")).not.toContain(
+      "Updated on GitHub",
+    );
+    expect(await view.evaluate("document.body.textContent")).toContain(
+      "Loading project",
+    );
+    await view.evaluate("window.releaseProjectItems()");
+    await clickButton(view, "Edit WBS");
+  });
+}, 20_000);
+
+test("SYN-3: 反映方式を復元し、最後の編集を自動反映してから取り消す", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          `document.querySelector('select:has(option[value=automatic])')?.value`,
+        ),
+      )
+      .toBe("manual");
+    await view.evaluate(`(() => {
+      const mode = document.querySelector('select:has(option[value=automatic])');
+      mode.value = "automatic";
+      mode.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await taskKey(view, "a", "F2");
+    await enterName(view, "First edit");
+    await Bun.sleep(1100);
+    await taskKey(view, "a", "F2");
+    await enterName(view, "Last edit");
+    await Bun.sleep(1100);
+    expect(await view.evaluate("window.wbsWrites")).toEqual([]);
+    await expect
+      .poll(() => view.evaluate("window.wbsWrites"), { timeout: 5000 })
+      .toEqual(["rename:a"]);
+    await clickButton(view, "Undo");
+    await expect
+      .poll(() => view.evaluate("window.wbsWrites"), { timeout: 5000 })
+      .toEqual(["rename:a", "rename:a"]);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=a]").textContent',
+        ),
+      )
+      .toBe("First edit");
+    await openWbs(view, url);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          `document.querySelector('select:has(option[value=automatic])')?.value`,
+        ),
+      )
+      .toBe("automatic");
+  });
+}, 20_000);
+
+test("SYN-3: 自動反映で競合した名前を保留し、別のタスクの名前を反映する", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await view.evaluate(`(() => {
+      const mode = document.querySelector("select:has(option[value=automatic])");
+      mode.value = "automatic";
+      mode.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await taskKey(view, "a", "F2");
+    await enterName(view, "Local preparation");
+    await taskKey(view, "b", "F2");
+    await enterName(view, "Local review");
+    await view.evaluate('window.changeTitle("Remote preparation")');
+    await expect
+      .poll(() => view.evaluate("window.wbsWrites"), { timeout: 5000 })
+      .toEqual(["rename:b"]);
+    await clickButton(view, "Keep GitHub’s value · Remote preparation");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          'document.querySelector("[data-wbs-task=a]").textContent',
+        ),
+      )
+      .toBe("Remote preparation");
+  });
+}, 15_000);
+
 test("SYN-1、SYN-3: フォーカスと定期更新で読み込み、利用上限の後は残りの順序を反映する", async () => {
   await withApp(async (view, url) => {
     await openWbs(view, url);
@@ -851,14 +1253,13 @@ test("SYN-1、SYN-3: フォーカスと定期更新で読み込み、利用上�
         ),
       )
       .toBe("Focus update");
-    await view.evaluate(
-      '(() => { window.changeTitle("Scheduled update"); window.refreshWbs(); })()',
-    );
+    await view.evaluate('window.changeTitle("Scheduled update")');
     await expect
       .poll(() =>
-        view.evaluate(
-          'document.querySelector("[data-wbs-task=a]").textContent',
-        ),
+        view.evaluate(`(() => {
+          window.refreshWbs();
+          return document.querySelector("[data-wbs-task=a]").textContent;
+        })()`),
       )
       .toBe("Scheduled update");
     await taskKey(view, "b", "Tab");

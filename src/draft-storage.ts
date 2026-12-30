@@ -1,21 +1,45 @@
+import type { Plan } from "./plan";
 import type { Draft } from "./wbs";
 
-function openDrafts(): Promise<IDBDatabase> {
+type Stores = { wbs: Draft; plans: Plan };
+
+export const planStorageKey = (viewerId: string, projectId: string) =>
+  JSON.stringify([viewerId, projectId]);
+
+function openStorage(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open("gitplan", 1);
-    request.onupgradeneeded = () => request.result.createObjectStore("wbs");
-    request.onsuccess = () => resolve(request.result);
+    const request = indexedDB.open("gitplan", 2);
+    let blocked = false;
+    request.onupgradeneeded = (event) => {
+      if (event.oldVersion < 1) request.result.createObjectStore("wbs");
+      if (event.oldVersion < 2) request.result.createObjectStore("plans");
+    };
+    request.onsuccess = () => {
+      const database = request.result;
+      if (blocked) {
+        database.close();
+        return;
+      }
+      database.onversionchange = () => database.close();
+      resolve(database);
+    };
     request.onerror = () => reject(request.error);
-    request.onblocked = () => reject(new Error("IndexedDB upgrade blocked"));
+    request.onblocked = () => {
+      blocked = true;
+      reject(new Error("IndexedDB upgrade blocked"));
+    };
   });
 }
 
-export async function loadDraft(key: string): Promise<Draft | undefined> {
-  const database = await openDrafts();
+async function load<Store extends keyof Stores>(
+  store: Store,
+  key: string,
+): Promise<Stores[Store] | undefined> {
+  const database = await openStorage();
   try {
     return await new Promise((resolve, reject) => {
-      const transaction = database.transaction("wbs");
-      const request = transaction.objectStore("wbs").get(key);
+      const transaction = database.transaction(store);
+      const request = transaction.objectStore(store).get(key);
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
       transaction.onabort = () => reject(transaction.error);
@@ -25,16 +49,33 @@ export async function loadDraft(key: string): Promise<Draft | undefined> {
   }
 }
 
-export async function saveDraft(key: string, draft: Draft): Promise<void> {
-  const database = await openDrafts();
+async function save<Store extends keyof Stores>(
+  store: Store,
+  key: string,
+  value: Stores[Store],
+): Promise<void> {
+  const database = await openStorage();
   try {
     await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction("wbs", "readwrite");
+      const transaction = database.transaction(store, "readwrite");
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(transaction.error);
-      transaction.objectStore("wbs").put(draft, key);
+      transaction.objectStore(store).put(value, key);
     });
   } finally {
     database.close();
   }
+}
+
+export const loadDraft = (key: string) => load("wbs", key);
+export const saveDraft = (key: string, draft: Draft) => save("wbs", key, draft);
+
+export async function loadPlanCache(viewerId: string, projectId: string) {
+  const plan = await load("plans", planStorageKey(viewerId, projectId));
+  if (plan?.viewerId === viewerId && plan.project.id === projectId) return plan;
+}
+
+export function savePlanCache(plan: Plan) {
+  if (!plan.viewerId) return Promise.resolve();
+  return save("plans", planStorageKey(plan.viewerId, plan.project.id), plan);
 }

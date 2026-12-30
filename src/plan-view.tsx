@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  type CSSProperties,
   type KeyboardEvent,
   type RefObject,
   useLayoutEffect,
@@ -13,7 +14,9 @@ import {
   useRef,
   useState,
 } from "react";
+import { type Command, CommandPalette } from "./command-palette";
 import { type Language, messages } from "./messages";
+import { PlanExport } from "./plan-export";
 import { isoDate } from "./dates";
 import {
   orderTasks,
@@ -41,7 +44,7 @@ import {
 import { ScheduleIssues, TaskDetails, trackingMessages } from "./tracking-view";
 import { workCalendar } from "./work-calendar";
 import { useWbs } from "./use-wbs";
-import { descendants, editTasks } from "./wbs";
+import { copyTasks, descendants, editTasks } from "./wbs";
 import { WbsPanel } from "./wbs-panel";
 import { wbsMessages } from "./wbs-messages";
 import { dayWidths, localToday, type Scale, ticks, timeline } from "./timeline";
@@ -57,6 +60,7 @@ type Props = {
   language: Language;
   headingRef: RefObject<HTMLHeadingElement | null>;
   setupSaved: boolean;
+  cached: boolean;
   onSetup: () => void;
   onBack: () => void;
 };
@@ -67,6 +71,7 @@ export function PlanView({
   language,
   headingRef,
   setupSaved,
+  cached,
   onSetup,
   onBack,
 }: Props) {
@@ -77,6 +82,8 @@ export function PlanView({
   const wbs = useWbs(opened, store);
   const plan = wbs.plan;
   const [editing, setEditing] = useState(false);
+  const [columnsOpen, setColumnsOpen] = useState(false);
+  const [exportKind, setExportKind] = useState<"print" | "svg">();
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [calendarPreview, setCalendarPreview] =
     useState<Pick<PlanSettings, "calendar" | "anchor">>();
@@ -86,6 +93,11 @@ export function PlanView({
     { id: string; x: number; kind: "move" | "resize" | "link" } | undefined
   >(undefined);
   const [selected, setSelected] = useState<string>();
+  const [selection, setSelection] = useState<Set<string>>();
+  const selectionAnchor = useRef<string | undefined>(undefined);
+  const [clipboard, setClipboard] = useState<Task[]>([]);
+  const [bulkDuration, setBulkDuration] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [detailId, setDetailId] = useState<string>();
   const [entry, setEntry] = useState<{
     value: string;
@@ -105,6 +117,10 @@ export function PlanView({
     wbs.reviewing ||
     calendarOpen;
   const activeTask = selected ? plan.tasks.get(selected) : undefined;
+  const selectedIds = selection ?? new Set(activeTask ? [activeTask.id] : []);
+  const selectedCount = selection
+    ? [...selection].filter((id) => plan.tasks.has(id)).length
+    : selectedIds.size;
   const scheduleEditable = hasScheduleFields(plan.scheduleFields);
   const detailTask = detailId ? plan.tasks.get(detailId) : undefined;
 
@@ -190,6 +206,20 @@ export function PlanView({
 
   function taskShortcut(event: KeyboardEvent<HTMLButtonElement>, task: Task) {
     if (disabled) return;
+    const direction =
+      event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+    if (direction && !event.altKey) {
+      const index = tasks.findIndex(({ task: row }) => row.id === task.id);
+      const next = tasks[index + direction]?.task.id;
+      if (next) {
+        event.preventDefault();
+        if (event.shiftKey) extendSelection(next, task.id);
+        else selectTask(next);
+        focusTask.current = next;
+        virtualizer.scrollToIndex(index + direction);
+      }
+      return;
+    }
     if (
       event.key === "Tab" &&
       moveTask(task, event.shiftKey ? "outdent" : "indent")
@@ -215,6 +245,64 @@ export function PlanView({
       removeTask(task);
     }
   }
+  function selectTask(id: string) {
+    setSelected(id);
+    setSelection(undefined);
+    selectionAnchor.current = id;
+  }
+
+  function extendSelection(id: string, fallback: string) {
+    const first = tasks.findIndex(
+      ({ task }) => task.id === (selectionAnchor.current ?? fallback),
+    );
+    const last = tasks.findIndex(({ task }) => task.id === id);
+    if (first < 0 || last < 0) return;
+    selectionAnchor.current = tasks[first].task.id;
+    setSelected(id);
+    setSelection(
+      new Set(
+        tasks
+          .slice(Math.min(first, last), Math.max(first, last) + 1)
+          .map(({ task }) => task.id),
+      ),
+    );
+  }
+
+  function copySelection() {
+    setClipboard(
+      tasks.flatMap(({ task }) => {
+        const original = plan.tasks.get(task.id);
+        return original && selectedIds.has(task.id) ? [original] : [];
+      }),
+    );
+  }
+
+  function pasteSelection() {
+    if (!repository || !clipboard.length || disabled) return;
+    const identities = new Map(
+      clipboard.map(({ id }) => [id, `draft-${crypto.randomUUID()}`]),
+    );
+    const pasted = copyTasks(
+      clipboard,
+      identities,
+      repository,
+      activeTask?.parent,
+    );
+    if (wbs.edit({ kind: "paste", tasks: pasted, after: activeTask?.id })) {
+      setSelection(new Set(pasted.map(({ id }) => id)));
+      setSelected(pasted[0].id);
+      selectionAnchor.current = pasted[0].id;
+    }
+  }
+
+  function toggleEditing() {
+    setEditing(!editing);
+    setEntry(undefined);
+    setRemoving(undefined);
+    setBulkDuration(false);
+    setSelection(undefined);
+  }
+
   const [scale, setScale] = useState<Scale>("week");
   const [left, setLeft] = useState(0);
   const [width, setWidth] = useState(800);
@@ -257,6 +345,18 @@ export function PlanView({
     () => new Set(tasks.map(({ task }) => task.parent)),
     [tasks],
   );
+  const canEditDuration =
+    selectedCount > 1 &&
+    Boolean(plan.scheduleFields?.duration) &&
+    [...selectedIds].every((id) => {
+      const task = plan.tasks.get(id);
+      return (
+        task &&
+        !task.status &&
+        !parentIds.has(id) &&
+        taskMode(task) !== "manual"
+      );
+    });
   const cyclePath = (path: string[]) =>
     path.map((id) => plan.tasks.get(id)?.title ?? id).join(" → ");
   const geometry = useMemo(() => timeline(tasks, today), [tasks, today]);
@@ -404,14 +504,29 @@ export function PlanView({
                 className="task-edit"
                 data-wbs-task={task.id}
                 type="button"
-                aria-pressed={selected === task.id}
+                aria-pressed={selectedIds.has(task.id)}
                 draggable={!disabled}
                 disabled={wbs.applying}
                 style={{
                   paddingInlineStart: Math.min(row.original.depth, 8) * 13,
                 }}
                 onFocus={() => setSelected(task.id)}
-                onClick={() => setSelected(task.id)}
+                onClick={(event) => {
+                  if (event.shiftKey) extendSelection(task.id, task.id);
+                  else if (event.metaKey || event.ctrlKey) {
+                    const next = new Set(
+                      selection ??
+                        (selectionAnchor.current
+                          ? [selectionAnchor.current]
+                          : []),
+                    );
+                    if (next.has(task.id)) next.delete(task.id);
+                    else next.add(task.id);
+                    setSelected(task.id);
+                    setSelection(next);
+                    selectionAnchor.current = task.id;
+                  } else selectTask(task.id);
+                }}
                 onDoubleClick={() => beginName(task)}
                 onKeyDown={(event) => taskShortcut(event, task)}
                 onDragStart={(event) => {
@@ -592,11 +707,37 @@ export function PlanView({
         ]
       : []),
   ];
+  const customColumns = wbs.draft.columnLayout;
   const table = useReactTable({
     data: tasks,
     columns,
+    state: {
+      columnOrder: customColumns?.order ?? [],
+      columnVisibility: Object.fromEntries(
+        (customColumns?.hidden ?? []).map((id) => [id, false]),
+      ),
+    },
     getCoreRowModel: getCoreRowModel(),
   });
+  const tableColumns = table.getAllLeafColumns();
+  const shownColumns = table.getVisibleLeafColumns();
+  const layoutStyle = customColumns
+    ? ({
+        "--active-columns": shownColumns
+          .map(({ id }) =>
+            id === "task" ? "minmax(74px, 2fr)" : "minmax(0, 1fr)",
+          )
+          .join(" "),
+      } as CSSProperties)
+    : undefined;
+
+  function moveColumn(index: number, offset: number) {
+    const order = tableColumns.map(({ id }) => id);
+    const next = index + offset;
+    [order[index], order[next]] = [order[next], order[index]];
+    wbs.setColumnLayout({ order, hidden: customColumns?.hidden ?? [] });
+  }
+
   const rows = table.getRowModel().rows;
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -667,35 +808,191 @@ export function PlanView({
       }),
     [language, scale],
   );
+  function exportCell(id: string, row: TaskRow) {
+    const { task, wbs } = row;
+    switch (id) {
+      case "wbs":
+        return wbs;
+      case "task":
+        return task.title;
+      case "start":
+        return task.start ?? "—";
+      case "finish":
+        return (
+          (task.status === "completed"
+            ? plan.tasks.get(task.id)?.finish
+            : task.finish) ?? "—"
+        );
+      case "slack":
+        return String(schedule?.slack.get(task.id) ?? "—");
+      case "progress": {
+        const value = schedule?.progress.get(task.id);
+        return value === undefined ? "—" : `${value}%`;
+      }
+      case "predecessor":
+        return (
+          taskDependencies(task)
+            .flatMap(({ from, type, lag }) => {
+              const wbs = wbsByTaskId.get(from);
+              return wbs
+                ? [`${wbs}${type}${lag > 0 ? "+" : ""}${lag ? `${lag}d` : ""}`]
+                : [];
+            })
+            .join(", ") || "—"
+        );
+      default:
+        return "";
+    }
+  }
+
   const todayX = x(today) + dayWidth / 2;
+
+  const editorCommands: Command[] = [
+    {
+      name: editText.add,
+      disabled: disabled || !repository,
+      run: () => beginName(activeTask, true),
+    },
+    {
+      name: editText.rename,
+      disabled: disabled || !activeTask,
+      run: () => beginName(activeTask),
+    },
+    ...(["up", "down", "indent", "outdent"] as const).map((kind) => ({
+      name: editText[kind],
+      disabled:
+        disabled ||
+        !activeTask ||
+        editTasks(wbs.draft.tasks, { kind, id: activeTask.id }) ===
+          wbs.draft.tasks,
+      run: () => {
+        if (activeTask) moveTask(activeTask, kind);
+      },
+    })),
+    {
+      name: editText.remove,
+      disabled: disabled || !activeTask,
+      run: () => {
+        if (activeTask) removeTask(activeTask);
+      },
+    },
+    {
+      name: editText.undo,
+      disabled: disabled || !wbs.draft.past.length,
+      run: () => wbs.undo(false),
+    },
+    {
+      name: editText.redo,
+      disabled: disabled || !wbs.draft.future.length,
+      run: () => wbs.undo(true),
+    },
+    { name: editText.copy, disabled: !selectedCount, run: copySelection },
+    {
+      name: editText.paste,
+      disabled: disabled || !repository || !clipboard.length,
+      run: pasteSelection,
+    },
+    {
+      name: editText.bulkDuration,
+      disabled: disabled || !canEditDuration,
+      run: () => setBulkDuration(true),
+    },
+  ];
 
   return (
     <section
       className={plan.settings ? "plan has-schedule" : "plan"}
       aria-labelledby="plan-title"
       onKeyDown={(event) => {
+        if (!(event.metaKey || event.ctrlKey) || paletteOpen) return;
+        const key = event.key.toLowerCase();
+        if (key === "k") {
+          event.preventDefault();
+          setPaletteOpen(true);
+          return;
+        }
         if (
           !editing ||
           disabled ||
-          event.target instanceof HTMLInputElement ||
-          !(event.metaKey || event.ctrlKey)
+          (event.target instanceof Element &&
+            event.target.closest("input, textarea, select, [contenteditable]"))
         )
           return;
-        if (event.key.toLowerCase() === "z") {
+        if (key === "c" && selectedCount) {
+          event.preventDefault();
+          copySelection();
+        }
+        if (key === "v" && clipboard.length) {
+          event.preventDefault();
+          pasteSelection();
+        }
+        if (key === "z") {
           event.preventDefault();
           wbs.undo(event.shiftKey);
         }
       }}
     >
+      {paletteOpen && (
+        <CommandPalette
+          language={language}
+          onClose={() => setPaletteOpen(false)}
+          commands={[
+            {
+              name: editing ? editText.done : editText.edit,
+              disabled: !wbs.editable || wbs.applying,
+              run: toggleEditing,
+            },
+            ...(editing ? editorCommands : []),
+            {
+              name: editText.review,
+              disabled: disabled || !wbs.changes.length || wbs.rateBlocked,
+              run: wbs.review,
+            },
+            {
+              name: tracking.details,
+              disabled: !activeTask,
+              run: () => setDetailId(activeTask?.id),
+            },
+            {
+              name: scheduleText.calendar,
+              disabled: disabled || !plan.settings,
+              run: () => setCalendarOpen(true),
+            },
+            {
+              name: editText.columns,
+              disabled: !wbs.canSaveLayout || !tasks.length,
+              run: () => setColumnsOpen(true),
+            },
+            {
+              name: editText.print,
+              disabled: !tasks.length,
+              run: () => setExportKind("print"),
+            },
+            {
+              name: editText.downloadSvg,
+              disabled: !tasks.length,
+              run: () => setExportKind("svg"),
+            },
+          ]}
+        />
+      )}
       <div className="plan-toolbar">
         <div className="plan-heading">
           <button className="back quiet" type="button" onClick={onBack}>
             ← {text.back}
           </button>
+          <button
+            className="quiet"
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+          >
+            {editText.commands}
+          </button>
           <h2 id="plan-title" ref={headingRef} tabIndex={-1}>
             {plan.project.title}
           </h2>
           <p className="secondary">{text.taskCount(tasks.length)}</p>
+          {cached && <p role="status">{text.cachedPlan}</p>}
           {plan.settings && (
             <p className="secondary">
               {text.setupShared(plan.settings.repository)}
@@ -710,6 +1007,20 @@ export function PlanView({
         </div>
         {tasks.length > 0 && (
           <div className="chart-controls">
+            <button type="button" onClick={() => setExportKind("print")}>
+              {editText.print}
+            </button>
+            <button type="button" onClick={() => setExportKind("svg")}>
+              {editText.downloadSvg}
+            </button>
+            <button
+              type="button"
+              disabled={!wbs.canSaveLayout}
+              aria-expanded={columnsOpen}
+              onClick={() => setColumnsOpen(!columnsOpen)}
+            >
+              {editText.columns}
+            </button>
             <fieldset className="segmented" aria-label={text.view}>
               {scales.map((unit) => (
                 <button
@@ -734,6 +1045,70 @@ export function PlanView({
           </div>
         )}
       </div>
+      {exportKind && tasks.length > 0 && (
+        <PlanExport
+          kind={exportKind}
+          title={plan.project.title}
+          columns={shownColumns.map(({ id, columnDef }) => ({
+            id,
+            label: String(columnDef.header),
+            width: id === "task" ? 250 : id === "wbs" ? 55 : 115,
+          }))}
+          rows={tasks}
+          cell={exportCell}
+          geometry={geometry}
+          markers={markers}
+          first={firstDay}
+          end={endDay}
+          dayWidth={dayWidth}
+          onClose={() => setExportKind(undefined)}
+        />
+      )}
+      {columnsOpen && (
+        <fieldset className="column-settings" disabled={!wbs.canSaveLayout}>
+          <legend>{editText.columns}</legend>
+          {tableColumns.map((entry, index) => {
+            const name = String(entry.columnDef.header);
+            return (
+              <div key={entry.id}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={entry.getIsVisible()}
+                    disabled={entry.id === "task"}
+                    onChange={(event) => {
+                      const hidden = new Set(customColumns?.hidden);
+                      if (event.currentTarget.checked) hidden.delete(entry.id);
+                      else hidden.add(entry.id);
+                      wbs.setColumnLayout({
+                        order: tableColumns.map(({ id }) => id),
+                        hidden: [...hidden],
+                      });
+                    }}
+                  />
+                  {name}
+                </label>
+                <button
+                  type="button"
+                  aria-label={editText.columnUp(name)}
+                  disabled={index === 0}
+                  onClick={() => moveColumn(index, -1)}
+                >
+                  ←
+                </button>
+                <button
+                  type="button"
+                  aria-label={editText.columnDown(name)}
+                  disabled={index === tableColumns.length - 1}
+                  onClick={() => moveColumn(index, 1)}
+                >
+                  →
+                </button>
+              </div>
+            );
+          })}
+        </fieldset>
+      )}
       {plan.settings && (
         <div className="wbs-actions">
           {wbs.editable && (
@@ -767,25 +1142,41 @@ export function PlanView({
           {wbs.editable && (
             <button
               type="button"
-              onClick={() => {
-                setEditing(!editing);
-                setEntry(undefined);
-                setRemoving(undefined);
-              }}
+              onClick={toggleEditing}
               disabled={wbs.applying}
             >
               {editing ? editText.done : editText.edit}
             </button>
           )}
-          {wbs.changes.length > 0 && (
-            <button
-              type="button"
-              onClick={wbs.review}
-              disabled={disabled || wbs.rateBlocked}
-            >
-              {wbs.problem ? editText.retry : editText.review}
-            </button>
+          {wbs.editable && (
+            <label>
+              {editText.applyMode}{" "}
+              <select
+                value={wbs.applyMode}
+                disabled={wbs.applying || wbs.reviewing}
+                onChange={(event) =>
+                  wbs.changeApplyMode(
+                    event.currentTarget.value === "automatic"
+                      ? "automatic"
+                      : "manual",
+                  )
+                }
+              >
+                <option value="manual">{editText.manual}</option>
+                <option value="automatic">{editText.automatic}</option>
+              </select>
+            </label>
           )}
+          {wbs.changes.length > 0 &&
+            (wbs.applyMode === "manual" || wbs.problem) && (
+              <button
+                type="button"
+                onClick={wbs.review}
+                disabled={disabled || wbs.rateBlocked}
+              >
+                {wbs.problem ? editText.retry : editText.review}
+              </button>
+            )}
           {(editing || wbs.changes.length > 0 || wbs.applying) && (
             <p role="status" className="secondary">
               {wbs.applying
@@ -800,57 +1191,54 @@ export function PlanView({
       {editing && wbs.editable && (
         <div className="wbs-editor">
           <div className="wbs-actions">
-            <button
-              type="button"
-              disabled={disabled || !repository}
-              onClick={() => beginName(activeTask, true)}
-            >
-              {editText.add}
-            </button>
-            <button
-              type="button"
-              disabled={disabled || !activeTask}
-              onClick={() => beginName(activeTask)}
-            >
-              {editText.rename}
-            </button>
-            {(["up", "down", "indent", "outdent"] as const).map((kind) => (
+            {editorCommands.map(({ name, disabled, run }) => (
               <button
-                key={kind}
+                key={name}
                 type="button"
-                disabled={
-                  disabled ||
-                  !activeTask ||
-                  editTasks(wbs.draft.tasks, { kind, id: activeTask.id }) ===
-                    wbs.draft.tasks
-                }
-                onClick={() => activeTask && moveTask(activeTask, kind)}
+                disabled={disabled}
+                onClick={run}
               >
-                {editText[kind]}
+                {name}
               </button>
             ))}
-            <button
-              type="button"
-              disabled={disabled || !activeTask}
-              onClick={() => activeTask && removeTask(activeTask)}
-            >
-              {editText.remove}
-            </button>
-            <button
-              type="button"
-              disabled={disabled || !wbs.draft.past.length}
-              onClick={() => wbs.undo(false)}
-            >
-              {editText.undo}
-            </button>
-            <button
-              type="button"
-              disabled={disabled || !wbs.draft.future.length}
-              onClick={() => wbs.undo(true)}
-            >
-              {editText.redo}
-            </button>
+            {selectedCount > 1 && (
+              <p role="status">{editText.selected(selectedCount)}</p>
+            )}
           </div>
+          {bulkDuration && canEditDuration && (
+            <form
+              className="wbs-actions"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const duration = Number(
+                  new FormData(event.currentTarget).get("duration"),
+                );
+                if (
+                  wbs.edit({ kind: "bulkDuration", ids: selectedIds, duration })
+                ) {
+                  setBulkDuration(false);
+                }
+              }}
+            >
+              <label>
+                {scheduleText.duration}{" "}
+                <input
+                  type="number"
+                  name="duration"
+                  min="1"
+                  step="1"
+                  required
+                  disabled={disabled}
+                />
+              </label>
+              <button type="submit" disabled={disabled}>
+                {editText.bulkSave}
+              </button>
+              <button type="button" onClick={() => setBulkDuration(false)}>
+                {editText.cancel}
+              </button>
+            </form>
+          )}
           <p className="secondary">{editText.instruction}</p>
           {plan.settings && (
             <p className="secondary">{scheduleText.dependencyHint}</p>
@@ -859,6 +1247,7 @@ export function PlanView({
             <p className="secondary">{scheduleText.missingFields}</p>
           )}
           {activeTask &&
+            selectedCount <= 1 &&
             config &&
             scheduleEditable &&
             !parentIds.has(activeTask.id) && (
@@ -1051,12 +1440,17 @@ export function PlanView({
               aria-label={text.table}
               aria-rowcount={rows.length + 1}
               ref={tablePane}
+              style={layoutStyle}
             >
               <thead className="table-header">
                 {table.getHeaderGroups().map((group) => (
                   <tr className="table-row" key={group.id} aria-rowindex={1}>
                     {group.headers.map((header) => (
-                      <th scope="col" key={header.id}>
+                      <th
+                        scope="col"
+                        key={header.id}
+                        data-column={header.column.id}
+                      >
                         {flexRender(
                           header.column.columnDef.header,
                           header.getContext(),
@@ -1120,7 +1514,7 @@ export function PlanView({
                       }
                     >
                       {row.getVisibleCells().map((cell) => (
-                        <td key={cell.id}>
+                        <td key={cell.id} data-column={cell.column.id}>
                           {flexRender(
                             cell.column.columnDef.cell,
                             cell.getContext(),

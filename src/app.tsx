@@ -1,4 +1,5 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
+import { loadPlanCache, savePlanCache } from "./draft-storage";
 import { createGitHubStore, GitHubError } from "./github";
 import { type Language, messages } from "./messages";
 import type { Plan, PlanDates, PlanStore, Project, SetupPreview } from "./plan";
@@ -34,6 +35,7 @@ export function App() {
   const [connection, setConnection] = useState<Connection | null>(null);
   const [selectedId, setSelectedId] = useState("");
   const [plan, setPlan] = useState<Plan | null>(null);
+  const [cached, setCached] = useState(false);
   const [settingUp, setSettingUp] = useState(false);
   const [preview, setPreview] = useState<SetupPreview | null>(null);
   const [setupSaved, setSetupSaved] = useState(false);
@@ -69,9 +71,12 @@ export function App() {
     let secondFrame = 0;
     const firstFrame = requestAnimationFrame(() => {
       secondFrame = requestAnimationFrame(() => {
-        openStarted.current = null;
-        performance.clearMeasures("gitplan:open-project");
-        performance.measure("gitplan:open-project", {
+        const measure = cached
+          ? "gitplan:cached-project"
+          : "gitplan:open-project";
+        if (!cached) openStarted.current = null;
+        performance.clearMeasures(measure);
+        performance.measure(measure, {
           start,
           end: performance.now(),
         });
@@ -81,7 +86,7 @@ export function App() {
       cancelAnimationFrame(firstFrame);
       cancelAnimationFrame(secondFrame);
     };
-  }, [plan]);
+  }, [plan, cached]);
 
   async function run(action: (signal: AbortSignal) => Promise<void>) {
     if (operation.current) return;
@@ -139,6 +144,7 @@ export function App() {
     setPending(false);
     setConnection(null);
     setPlan(null);
+    setCached(false);
     resetSetup();
     setRemember(false);
     if (tokenInput.current) tokenInput.current.value = "";
@@ -157,11 +163,62 @@ export function App() {
     event.preventDefault();
     const project = connection?.projects.find(({ id }) => id === selectedId);
     if (!project || !connection) return;
+    if (operation.current) return;
+    const { store } = connection;
     openStarted.current = performance.now();
+    performance.clearMeasures("gitplan:cached-project");
     void run(async (signal) => {
-      const result = await connection.store.readPlan(project, signal);
-      if (!signal.aborted) setPlan(result);
+      let settled = false;
+      try {
+        const result = await store.readPlan(
+          project,
+          signal,
+          ({ viewerId, settings }) => {
+            void (async () => {
+              const previous = await loadPlanCache(viewerId, project.id);
+              if (!previous || settled || signal.aborted) return;
+              const allowed = await store.verifyIssueAccess(
+                viewerId,
+                [...previous.tasks.keys()],
+                signal,
+              );
+              if (!allowed || settled || signal.aborted) return;
+              setCached(true);
+              setPlan({
+                ...previous,
+                project,
+                settings,
+                viewerId: undefined,
+                canInitialize: false,
+              });
+            })().catch(() => {});
+          },
+        );
+        if (signal.aborted) return;
+        setCached(false);
+        setPlan(result);
+        void savePlanCache(result).catch(() => {});
+      } catch (error) {
+        if (!signal.aborted) {
+          openStarted.current = null;
+          setCached(false);
+          setPlan(null);
+        }
+        throw error;
+      } finally {
+        settled = true;
+      }
     });
+  }
+
+  function closeProject() {
+    operation.current?.abort();
+    operation.current = null;
+    openStarted.current = null;
+    setPending(false);
+    setCached(false);
+    setPlan(null);
+    resetSetup();
   }
 
   function changeConnection() {
@@ -171,6 +228,7 @@ export function App() {
     setFeedback(null);
     setConnection(null);
     setPlan(null);
+    setCached(false);
     resetSetup();
   }
 
@@ -200,6 +258,7 @@ export function App() {
       const savedPlan = await connection.store.readPlan(plan.project, signal);
       if (signal.aborted) return;
       setPlan(savedPlan);
+      void savePlanCache(savedPlan).catch(() => {});
       resetSetup();
       setSetupSaved(true);
     });
@@ -285,17 +344,15 @@ export function App() {
         />
       ) : plan && connection ? (
         <PlanView
-          key={plan.project.id}
+          key={`${plan.project.id}:${cached ? "cached" : "current"}`}
+          cached={cached}
           store={connection.store}
           plan={plan}
           language={language}
           headingRef={title}
           setupSaved={setupSaved}
           onSetup={() => setSettingUp(true)}
-          onBack={() => {
-            setPlan(null);
-            resetSetup();
-          }}
+          onBack={closeProject}
         />
       ) : connection ? (
         <section className="setup-card">
