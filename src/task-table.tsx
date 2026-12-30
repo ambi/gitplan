@@ -6,7 +6,9 @@ import {
   useState,
 } from "react";
 import type { Command } from "./command-palette";
+import { dependencyMessages } from "./dependency-editor";
 import type { Language } from "./messages";
+import { dependencyTypes } from "./schedule-fields";
 import { scheduleMessages } from "./schedule-view";
 import { wbsMessages } from "./wbs-messages";
 
@@ -218,10 +220,23 @@ export function TableHelp({
           ))}
         </dl>
         {dependencies && (
-          <p className="secondary">
-            {scheduleMessages[language].predecessor}:{" "}
-            {scheduleMessages[language].dependencyHint}
-          </p>
+          <>
+            <p>{scheduleMessages[language].predecessor}</p>
+            <dl>
+              {dependencyTypes.map((type) => (
+                <div key={type}>
+                  <dt>3{type}</dt>
+                  <dd>{dependencyMessages[language].types[type]}</dd>
+                </div>
+              ))}
+              {[2, -1].map((lag) => (
+                <div key={lag}>
+                  <dt>{`3FS${lag > 0 ? "+" : ""}${lag}d`}</dt>
+                  <dd>{dependencyMessages[language].lagDays(lag)}</dd>
+                </div>
+              ))}
+            </dl>
+          </>
         )}
       </div>
     </details>

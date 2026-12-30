@@ -101,6 +101,32 @@ export function encodeDependencies(
   return tokens.sort().join("; ") || undefined;
 }
 
+/** The edit that sets a task's predecessors, or undefined beyond GitHub's limits. */
+export function dependencyPatch(
+  task: Task,
+  dependencies: readonly Dependency[],
+  tasks: ReadonlyMap<string, Task>,
+): Pick<Task, "blockedBy" | "dependencyDetails"> | undefined {
+  const patch = {
+    blockedBy: dependencies.map(({ from }) => from).sort(),
+    dependencyDetails: dependencies
+      .filter(({ type, lag }) => type !== "FS" || lag !== 0)
+      .sort((a, b) => a.from.localeCompare(b.from)),
+  };
+  // An issue that does not exist yet could still receive the longest number.
+  const references = new Map(
+    [...tasks].map(([id, issue]) => [
+      id,
+      issue.number ? issue : { ...issue, number: Number.MAX_SAFE_INTEGER },
+    ]),
+  );
+  const text = encodeDependencies({ ...task, ...patch }, references) ?? "";
+  return dependencies.length > 50 ||
+    new TextEncoder().encode(text).length > 1024
+    ? undefined
+    : patch;
+}
+
 function constraintToken(entry: string) {
   const match = /^(start|finish)(>=|<=|=)(\d{4}-\d{2}-\d{2})$/.exec(
     entry.trim(),

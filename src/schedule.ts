@@ -146,15 +146,86 @@ function pinnedStart(task: Task) {
     : task.fixedStart;
 }
 
+function scheduledTasks(allTasks: ReadonlyMap<string, Task>) {
+  const tasks = new Map(
+    [...allTasks].filter(([, task]) => task.status !== "cancelled"),
+  );
+  const children = new Map<string, string[]>();
+  for (const task of allTasks.values()) {
+    if (!task.parent || !tasks.has(task.parent)) continue;
+    const group = children.get(task.parent) ?? [];
+    if (tasks.has(task.id)) group.push(task.id);
+    children.set(task.parent, group);
+  }
+  return { tasks, children };
+}
+
+/** Tasks that would close a cycle at the other end of a new FS dependency. */
+export function cyclicLinks(
+  allTasks: ReadonlyMap<string, Task>,
+  calendar: PlanSettings["calendar"],
+  end: { from: string } | { to: string },
+): Set<string> {
+  const { tasks, children } = scheduledTasks(allTasks);
+  const { nodes } = calculatePass(
+    tasks,
+    children,
+    workCalendar(calendar),
+    undefined,
+    new Map(),
+  );
+  const cyclic = new Set<string>();
+  const forward = "to" in end;
+  const node = nodes.get(forward ? end.to : end.from);
+  if (!node) return cyclic;
+  const connected = new Map<Vertex, Vertex[]>();
+  const all = new Set(
+    [...nodes.values()].flatMap(({ gate, start, finish }) => [
+      gate,
+      start,
+      finish,
+    ]),
+  );
+  for (const point of all) {
+    for (const { to } of point.edges) {
+      all.add(to);
+      const [key, next] = forward ? [point, to] : [to, point];
+      connected.set(key, [...(connected.get(key) ?? []), next]);
+    }
+  }
+  const seen = new Set([forward ? node.gate : node.finish]);
+  for (const point of seen) {
+    for (const next of connected.get(point) ?? []) seen.add(next);
+  }
+  for (const [id, { gate, finish }] of nodes) {
+    if (seen.has(forward ? finish : gate)) cyclic.add(id);
+  }
+  return cyclic;
+}
+
+/** The dates shown for a task: calculated ones once the plan has a base date. */
+export function shownDates(
+  task: Task,
+  schedule: Pick<ReturnType<typeof calculateSchedule>, "dates"> | undefined,
+  anchor: string | null | undefined,
+): Pick<Task, "start" | "finish"> {
+  const dates = schedule?.dates.get(task.id);
+  if (
+    !anchor ||
+    task.status === "cancelled" ||
+    (!dates && keepsStoredDates(task))
+  )
+    return { start: task.start, finish: task.finish };
+  return { start: dates?.start, finish: dates?.finish };
+}
+
 export function calculateSchedule(
   allTasks: ReadonlyMap<string, Task>,
   calendar: PlanSettings["calendar"],
   anchor?: PlanSettings["anchor"] | string | null,
 ) {
   const work = workCalendar(calendar);
-  const tasks = new Map(
-    [...allTasks].filter(([, task]) => task.status !== "cancelled"),
-  );
+  const { tasks, children } = scheduledTasks(allTasks);
   const selectedDate = typeof anchor === "string" ? anchor : anchor?.date;
   const backwards =
     typeof anchor === "object" && anchor?.direction === "from-finish";
@@ -166,13 +237,6 @@ export function calculateSchedule(
     selectedDate && backwards
       ? work.onOrBefore(dayNumber(selectedDate))
       : undefined;
-  const children = new Map<string, string[]>();
-  for (const task of allTasks.values()) {
-    if (!task.parent || !tasks.has(task.parent)) continue;
-    const group = children.get(task.parent) ?? [];
-    if (tasks.has(task.id)) group.push(task.id);
-    children.set(task.parent, group);
-  }
 
   function pass(
     start: number | undefined,

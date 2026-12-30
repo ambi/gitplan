@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { dayNumber, isDate } from "./dates";
 import { settingsLocation } from "./github";
 import { japaneseHolidays, japaneseHolidayYears } from "./japanese-holidays";
@@ -63,7 +63,7 @@ export const scheduleMessages = {
     invalidDates: "日付を確認してください。",
     predecessor: "先行",
     dependencyHint:
-      "WBS 番号と依存の種類を入力します。例 3FS+2d, 4SS-1d。種類を省略すると FS になります。",
+      "例: 3FS+2d は、WBS 3 が終わって 2 稼働日空けてから開始します。複数はカンマで区切ります。種類の一覧は「操作キー」にあります。",
     invalidDependency:
       "先行欄の WBS 番号、種類、ラグを確認してください。同じタスクを重複して指定できません。",
     dependencyLimit:
@@ -75,8 +75,21 @@ export const scheduleMessages = {
       `${task} の日付が ${source} との依存関係に合いません。`,
     duration: "期間（稼働日）",
     mode: "日程の計算",
-    auto: "自動",
     manual: "手動",
+    modeEffects: [
+      [
+        "できるだけ早く・できるだけ遅く",
+        "先行タスク、期間、稼働日から日程を自動で計算します。先行タスクが動くと、このタスクも動きます。",
+      ],
+      [
+        "日付の固定",
+        "自動計算のまま、開始日か終了日だけを指定した日に固定します。先行タスクが遅れても動きません。",
+      ],
+      [
+        "手動",
+        "入力した開始日と終了日をそのまま使います。先行タスクが動いても変わらず、依存に合わなければ警告します。",
+      ],
+    ],
     start: "開始予定日",
     finish: "終了予定日",
     save: "日程を更新",
@@ -143,7 +156,7 @@ export const scheduleMessages = {
     invalidDates: "Check the dates you entered.",
     predecessor: "Predecessors",
     dependencyHint:
-      "Enter WBS numbers and dependency types, such as 3FS+2d, 4SS-1d. The default type is FS.",
+      "Example: 3FS+2d starts 2 workdays after WBS 3 finishes. Separate entries with commas. Keyboard shortcuts lists the types.",
     invalidDependency:
       "Check each WBS number, type, and lag. Enter each predecessor only once.",
     dependencyLimit:
@@ -155,8 +168,21 @@ export const scheduleMessages = {
       `The dates for ${task} conflict with its dependency on ${source}.`,
     duration: "Duration (workdays)",
     mode: "Scheduling",
-    auto: "Automatic",
     manual: "Manual",
+    modeEffects: [
+      [
+        "As early / as late as possible",
+        "Dates are calculated from predecessors, duration, and working days. The task moves when a predecessor moves.",
+      ],
+      [
+        "Fixed date",
+        "Still automatic, but the start or finish stays on the date you choose, even if a predecessor is late.",
+      ],
+      [
+        "Manual",
+        "Uses the start and finish you enter. They never move, and a warning appears if they conflict with a dependency.",
+      ],
+    ],
     start: "Planned start",
     finish: "Planned finish",
     save: "Update schedule",
@@ -480,6 +506,7 @@ export function TaskScheduleEditor({
     task.fixedStart ?? task.fixedFinish ?? "",
   );
   const [constraints, setConstraints] = useState(task);
+  const effects = useId();
   const bounds = [
     constraintProperties["start>="],
     constraintProperties["start<="],
@@ -533,6 +560,7 @@ export function TaskScheduleEditor({
         {labels.mode}
         <select
           name="schedulingMode"
+          aria-describedby={effects}
           disabled={disabled}
           value={mode}
           onChange={(event) =>
@@ -647,6 +675,14 @@ export function TaskScheduleEditor({
       <button type="submit" disabled={disabled}>
         {labels.save}
       </button>
+      <dl id={effects} className="mode-effects secondary">
+        {labels.modeEffects.map(([name, effect]) => (
+          <div key={name} className="mode-effect">
+            <dt>{name}</dt>
+            <dd>{effect}</dd>
+          </div>
+        ))}
+      </dl>
     </form>
   );
 }
@@ -683,24 +719,44 @@ export function PredecessorInput({
   label,
   disabled,
   tabStop,
+  hint,
+  onActive,
   onEdit,
 }: {
   initial: string;
   label: string;
   disabled: boolean;
   tabStop: boolean;
+  hint: string;
+  onActive: (active: boolean) => void;
   onEdit: (value: string) => boolean;
 }) {
   const [value, setValue] = useState(initial);
+  const active = useRef(false);
+  const changeActive = (next: boolean) => {
+    active.current = next;
+    onActive(next);
+  };
+  useEffect(
+    () => () => {
+      // Scrolling can remove a focused row without a blur event.
+      if (active.current) onActive(false);
+    },
+    [onActive],
+  );
   return (
     <input
       className="predecessor-input"
       tabIndex={tabStop ? 0 : -1}
       aria-label={label}
+      aria-describedby="table-hint"
+      title={hint}
       disabled={disabled}
       value={value}
+      onFocus={() => changeActive(true)}
       onChange={(event) => setValue(event.currentTarget.value)}
       onBlur={() => {
+        changeActive(false);
         if (value !== initial && !onEdit(value)) setValue(initial);
       }}
       onKeyDown={(event) => {
