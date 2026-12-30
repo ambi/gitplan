@@ -9,7 +9,10 @@ import {
   type CSSProperties,
   type KeyboardEvent,
   type MouseEvent,
+  type PointerEvent,
   type RefObject,
+  useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -32,11 +35,22 @@ import {
 } from "./plan";
 import {
   calculateSchedule,
-  keepsStoredDates,
+  shownDates,
   taskDependencies,
   taskMode,
 } from "./schedule";
-import { encodeDependencies } from "./schedule-fields";
+import { dependencyPatch } from "./schedule-fields";
+import { DependencyEditor } from "./dependency-editor";
+import {
+  type DragBlock,
+  dragBlock,
+  type DragKind,
+  linkBlock,
+  linkPatch,
+  movedBars,
+  previewDrag,
+} from "./gantt-drag";
+import { ganttMessages, GanttTip } from "./gantt-tip";
 import {
   CalendarEditor,
   parsePredecessors,
@@ -45,7 +59,6 @@ import {
   TaskScheduleEditor,
 } from "./schedule-view";
 import { ScheduleIssues, TaskDetails, trackingMessages } from "./tracking-view";
-import { workCalendar } from "./work-calendar";
 import { useWbs } from "./use-wbs";
 import {
   RemoveDialog,
@@ -80,6 +93,27 @@ function renderCell(cell: Cell<TaskRow, unknown>) {
   return typeof render === "function" ? render(cell.getContext()) : render;
 }
 
+type ChartPoint = {
+  x: number;
+  row: number;
+  /** Viewport positions of the chart's top edge and the pointer. */
+  top: number;
+  clientX: number;
+  clientY: number;
+};
+
+type GanttDrag = {
+  id: string;
+  gesture: DragKind | "link" | "blocked";
+  pointer: number;
+  /** Where the drag began, in chart pixels, so scrolling keeps the distance. */
+  from: number;
+  at: ChartPoint;
+  reason?: DragBlock;
+};
+
+const tipAt = ({ at }: GanttDrag) => ({ x: at.clientX, y: at.clientY });
+
 type Props = {
   plan: Plan;
   store: PlanStore;
@@ -107,6 +141,7 @@ export function PlanView({
   const editText = wbsMessages[language];
   const scheduleText = scheduleMessages[language];
   const tracking = trackingMessages[language];
+  const ganttText = ganttMessages[language];
   const wbs = useWbs(opened, store);
   const plan = wbs.plan;
   const [columnsOpen, setColumnsOpen] = useState(false);
@@ -116,17 +151,39 @@ export function PlanView({
   const calendarButton = useRef<HTMLButtonElement>(null);
   const [calendarPreview, setCalendarPreview] =
     useState<Pick<PlanSettings, "calendar" | "anchor">>();
-  const [scheduleNotice, setScheduleNotice] = useState<string>();
+  const [scheduleNotice, setScheduleNotice] = useState<{
+    id: string;
+    text: string;
+  }>();
   const [dependencyError, setDependencyError] = useState<string>();
-  const ganttDrag = useRef<
-    { id: string; x: number; kind: "move" | "resize" | "link" } | undefined
-  >(undefined);
+  // The ref serves pointer events that arrive before the next render.
+  const ganttDrag = useRef<GanttDrag | undefined>(undefined);
+  const [activeDrag, setActiveDrag] = useState<GanttDrag>();
+  const changeGanttDrag = useCallback((drag?: GanttDrag) => {
+    ganttDrag.current = drag;
+    setActiveDrag(drag);
+  }, []);
+  const dragging = activeDrag !== undefined;
+  useEffect(() => {
+    if (!dragging) return;
+    const cancel = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      changeGanttDrag(undefined);
+    };
+    window.addEventListener("keydown", cancel, true);
+    return () => window.removeEventListener("keydown", cancel, true);
+  }, [dragging, changeGanttDrag]);
   const [selected, setSelected] = useState<string>();
   const [selection, setSelection] = useState<Set<string>>();
   const selectionAnchor = useRef<string | undefined>(undefined);
   const [clipboard, setClipboard] = useState<Task[]>([]);
   const [bulkDuration, setBulkDuration] = useState(false);
   const [detailId, setDetailId] = useState<string>();
+  const detailHeading = useRef<HTMLHeadingElement>(null);
+  const focusDetail = useRef<"open" | "saved" | undefined>(undefined);
+  const [editingPredecessors, setEditingPredecessors] = useState(false);
   const [openEntry, setEntry] = useState<{ id?: string; after?: string }>();
   const entryText = useRef("");
   const [removing, setRemoving] = useState<{
@@ -206,6 +263,28 @@ export function PlanView({
     setCalendarOpen(false);
     setCalendarPreview(undefined);
   }
+
+  function openDetail(id?: string) {
+    if (!id) return;
+    setDetailId(id);
+    focusTask.current = undefined;
+    focusDetail.current = "open";
+  }
+
+  useLayoutEffect(() => {
+    if (!focusDetail.current || !detailHeading.current) return;
+    if (menu || removing || paletteOpen) return;
+    // Saving replaces the form, so the button that had focus is gone.
+    if (
+      focusDetail.current === "open" ||
+      !document.activeElement ||
+      document.activeElement === document.body
+    )
+      detailHeading.current.focus({
+        preventScroll: focusDetail.current === "saved",
+      });
+    focusDetail.current = undefined;
+  });
 
   useLayoutEffect(() => {
     const target = focusTask.current;
@@ -519,15 +598,13 @@ export function PlanView({
           }).map((task) => [task.id, task]),
         )
       : plan.tasks;
-    return orderTasks(shown).map((row) => {
-      if (!config?.anchor.date || row.task.status === "cancelled") return row;
-      const dates = schedule?.dates.get(row.task.id);
-      if (!dates && keepsStoredDates(row.task)) return row;
-      return {
-        ...row,
-        task: { ...row.task, start: dates?.start, finish: dates?.finish },
-      };
-    });
+    return orderTasks(shown).map((row) => ({
+      ...row,
+      task: {
+        ...row.task,
+        ...shownDates(row.task, schedule, config?.anchor.date),
+      },
+    }));
   }, [plan.tasks, config, schedule, adding, addAfter]);
   const planRows = useMemo(
     () => tasks.filter(({ task }) => task.id !== newRowId),
@@ -586,25 +663,12 @@ export function PlanView({
     const external = taskDependencies(task).filter(
       ({ from }) => !plan.tasks.has(from),
     );
-    const all = [...external, ...dependencies];
-    const patched = {
-      ...task,
-      blockedBy: all.map(({ from }) => from).sort(),
-      dependencyDetails: all
-        .filter(({ type, lag }) => type !== "FS" || lag !== 0)
-        .sort((a, b) => a.from.localeCompare(b.from)),
-    };
-    const references = new Map(
-      [...plan.tasks].map(([id, issue]) => [
-        id,
-        issue.number ? issue : { ...issue, number: Number.MAX_SAFE_INTEGER },
-      ]),
+    const patch = dependencyPatch(
+      task,
+      [...external, ...dependencies],
+      plan.tasks,
     );
-    if (
-      all.length > 50 ||
-      new TextEncoder().encode(encodeDependencies(patched, references) ?? "")
-        .length > 1024
-    ) {
+    if (!patch) {
       setDependencyError(scheduleText.dependencyLimit);
       return false;
     }
@@ -612,66 +676,192 @@ export function PlanView({
     return wbs.edit({
       kind: "schedule",
       id: task.id,
-      patch: {
-        blockedBy: patched.blockedBy,
-        dependencyDetails: patched.dependencyDetails,
-      },
+      patch,
     });
   }
 
-  function finishGanttDrag(clientX: number, row: number, chartX: number) {
-    const drag = ganttDrag.current;
-    ganttDrag.current = undefined;
-    if (!drag || disabled || !config) return;
+  const chartPoint = (event: PointerEvent<SVGSVGElement>): ChartPoint => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    return {
+      x: left + event.clientX - bounds.left,
+      row: firstRow + Math.floor((event.clientY - bounds.top) / rowHeight),
+      top: bounds.top,
+      clientX: event.clientX,
+      clientY: event.clientY,
+    };
+  };
+
+  function barAt(point: ChartPoint) {
+    const id = tasks[point.row]?.task.id;
+    const bar = geometry.bars.get(id);
+    return bar &&
+      point.x >= x(bar.start) - 6 &&
+      point.x <= x(bar.finish + 1) + 6
+      ? id
+      : undefined;
+  }
+
+  const dragDays = ({ from, at }: GanttDrag) =>
+    Math.round((at.x - from) / dayWidth);
+
+  const dragResult = useCallback(
+    (id: string, kind: DragKind, delta: number) =>
+      delta && config
+        ? previewDrag({
+            tasks: plan.tasks,
+            config,
+            bars: geometry.bars,
+            id,
+            kind,
+            delta,
+          })
+        : undefined,
+    [plan.tasks, config, geometry],
+  );
+
+  function finishGanttDrag(point: ChartPoint) {
+    const current = ganttDrag.current;
+    changeGanttDrag(undefined);
+    if (!current || disabled || !config) return;
+    setScheduleNotice(undefined);
+    const drag = { ...current, at: point };
     const task = plan.tasks.get(drag.id);
-    const bar = geometry.bars.get(drag.id);
-    if (!task || !bar) return;
-    if (drag.kind === "link") {
-      const to = plan.tasks.get(tasks[row]?.task.id);
-      const destination = to ? geometry.bars.get(to.id) : undefined;
+    if (!task || drag.gesture === "blocked") return;
+    if (drag.gesture === "link") {
+      const to = plan.tasks.get(barAt(point) ?? "");
       if (
         !to ||
-        to.id === task.id ||
-        to.blockedBy.includes(task.id) ||
-        (to.dependencyText && !to.dependencyDetails) ||
-        !destination ||
-        chartX < x(destination.start) - 6 ||
-        chartX > x(destination.finish + 1) + 6
+        linkBlock(plan.tasks, config.calendar, { from: task.id })(to.id)
       )
         return;
-      const local = taskDependencies(to).filter(({ from }) =>
-        plan.tasks.has(from),
-      );
-      updateDependencies(to, [...local, { from: task.id, type: "FS", lag: 0 }]);
+      updateDependencies(to, [
+        ...taskDependencies(to).filter(({ from }) => plan.tasks.has(from)),
+        { from: task.id, type: "FS", lag: 0 },
+      ]);
       return;
     }
-    const delta = Math.round((clientX - drag.x) / dayWidth);
-    if (!delta) return;
-    const manual = taskMode(task) === "manual";
-    if (drag.kind === "resize") {
-      const finish = Math.max(bar.start, bar.finish + delta);
-      const end = isoDate(finish);
-      if (!end) return;
-      const duration = Math.max(
-        1,
-        workCalendar(config.calendar).count(bar.start, finish),
-      );
-      wbs.edit({
-        kind: "schedule",
+    const result = dragResult(drag.id, drag.gesture, dragDays(drag));
+    if (!result) return;
+    const { startNoEarlierThan } = result.patch;
+    if (
+      wbs.edit({ kind: "schedule", id: task.id, patch: result.patch }) &&
+      startNoEarlierThan
+    )
+      setScheduleNotice({
         id: task.id,
-        patch: {
-          duration,
-          ...(manual ? { finish: end } : {}),
-        },
+        text: [
+          scheduleText.lowerBound(startNoEarlierThan),
+          ...result.reasons.map((reason) => ganttText.reason[reason]),
+        ].join(" "),
       });
-      return;
+  }
+
+  // Keep the last calculation while the pointer stays on the same day or bar.
+  const drag = disabled ? undefined : activeDrag;
+  const dragDelta =
+    drag && drag.gesture !== "link" && drag.gesture !== "blocked"
+      ? dragDays(drag)
+      : 0;
+  const dragId = drag?.id;
+  const dragKind =
+    drag?.gesture === "move" || drag?.gesture === "resize"
+      ? drag.gesture
+      : undefined;
+  const dragPreview = useMemo(
+    () =>
+      dragId && dragKind ? dragResult(dragId, dragKind, dragDelta) : undefined,
+    [dragResult, dragId, dragKind, dragDelta],
+  );
+  const linkFrom = drag?.gesture === "link" ? drag.id : undefined;
+  const linkBlocked = useMemo(
+    () =>
+      linkFrom && config
+        ? linkBlock(plan.tasks, config.calendar, { from: linkFrom })
+        : undefined,
+    [linkFrom, plan.tasks, config],
+  );
+  const linkTarget = drag && linkFrom ? barAt(drag.at) : undefined;
+  const linkReason = linkTarget ? linkBlocked?.(linkTarget) : undefined;
+  const linkMoves = useMemo(() => {
+    const to = plan.tasks.get(linkTarget ?? "");
+    const patch =
+      to && linkFrom && !linkReason
+        ? linkPatch(plan.tasks, linkFrom, to)
+        : undefined;
+    return to && patch && config
+      ? movedBars(plan.tasks, config, geometry.bars, to.id, patch).moved
+      : undefined;
+  }, [plan.tasks, config, geometry, linkFrom, linkTarget, linkReason]);
+  const movedPreview = dragPreview?.moved ?? linkMoves;
+  const linkSource = linkFrom ? geometry.bars.get(linkFrom) : undefined;
+
+  function dragTip() {
+    if (!drag) return null;
+    const task = plan.tasks.get(drag.id);
+    const bar = geometry.bars.get(
+      drag.gesture === "link" ? (linkTarget ?? "") : drag.id,
+    );
+    if (!task) return null;
+    const dates = (start?: string, finish?: string) =>
+      start && finish ? <p>{ganttText.dates(start, finish)}</p> : null;
+    const others = (id: string) => {
+      const count = [...(movedPreview?.keys() ?? [])].filter(
+        (moved) => moved !== id,
+      ).length;
+      return count > 0 && <p>{ganttText.others(count)}</p>;
+    };
+    if (drag.gesture === "blocked")
+      return (
+        <GanttTip at={tipAt(drag)} title={task.title} blocked>
+          <p>{drag.reason && ganttText.block[drag.reason]}</p>
+        </GanttTip>
+      );
+    if (drag.gesture === "link") {
+      const target = plan.tasks.get(linkTarget ?? "");
+      const next = linkMoves?.get(linkTarget ?? "") ?? bar;
+      return (
+        <GanttTip
+          at={tipAt(drag)}
+          title={
+            target && !linkReason
+              ? ganttText.link(task.title, target.title)
+              : (target?.title ?? task.title)
+          }
+          blocked={Boolean(linkReason)}
+        >
+          {!target && <p>{ganttText.chooseTarget}</p>}
+          {linkReason && <p>{ganttText.linkBlock[linkReason]}</p>}
+          {target && !linkReason && (
+            <>
+              {dates(isoDate(next?.start), isoDate(next?.finish))}
+              {others(target.id)}
+            </>
+          )}
+          <p className="secondary">{ganttText.escape}</p>
+        </GanttTip>
+      );
     }
-    const start = isoDate(bar.start + delta);
-    const finish = isoDate(bar.finish + delta);
-    if (!start || !finish) return;
-    const patch = manual ? { start, finish } : { startNoEarlierThan: start };
-    if (wbs.edit({ kind: "schedule", id: task.id, patch }) && !manual)
-      setScheduleNotice(scheduleText.lowerBound(start));
+    const refused = dragDelta !== 0 && !dragPreview;
+    return (
+      <GanttTip at={tipAt(drag)} title={task.title} blocked={refused}>
+        {refused ? (
+          <p>{ganttText.outOfRange}</p>
+        ) : (
+          dates(
+            dragPreview?.start ?? isoDate(bar?.start),
+            dragPreview?.finish ?? isoDate(bar?.finish),
+          )
+        )}
+        {dragPreview?.patch.duration !== undefined && (
+          <p>{ganttText.duration(dragPreview.patch.duration)}</p>
+        )}
+        {dragPreview?.reasons.map((reason) => (
+          <p key={reason}>{ganttText.reason[reason]}</p>
+        ))}
+        {others(task.id)}
+        <p className="secondary">{ganttText.escape}</p>
+      </GanttTip>
+    );
   }
 
   const columns = [
@@ -720,7 +910,7 @@ export function PlanView({
             className="task-details-button"
             aria-label={`${tracking.details} · ${task.title}`}
             title={tracking.details}
-            onClick={() => setDetailId(task.id)}
+            onClick={() => openDetail(task.id)}
           >
             …
           </button>
@@ -936,6 +1126,8 @@ export function PlanView({
                     return updateDependencies(task, dependencies);
                   }}
                   tabStop={row.index === tabStop}
+                  hint={scheduleText.dependencyHint}
+                  onActive={setEditingPredecessors}
                 />
               );
             },
@@ -1018,6 +1210,7 @@ export function PlanView({
 
   function changeScale(next: Scale) {
     if (next === scale) return;
+    changeGanttDrag(undefined);
     anchor.current = geometry.first + left / dayWidth + 2;
     setScale(next);
   }
@@ -1106,7 +1299,7 @@ export function PlanView({
     {
       name: tracking.details,
       disabled: !singleTask,
-      run: () => setDetailId(singleTask?.id),
+      run: () => openDetail(singleTask?.id),
     },
     ...(singleTask?.number
       ? [
@@ -1136,12 +1329,11 @@ export function PlanView({
       ? [
           {
             name: editText.editPredecessors,
-            disabled:
-              disabled ||
-              !singleTask ||
-              Boolean(wbs.draft.columnLayout?.hidden.includes("predecessor")),
+            disabled: disabled || !singleTask,
             run: () => {
-              if (singleTask)
+              if (wbs.draft.columnLayout?.hidden.includes("predecessor"))
+                openDetail(singleTask?.id);
+              else if (singleTask)
                 focusTask.current = { id: singleTask.id, predecessor: true };
             },
           },
@@ -1173,6 +1365,7 @@ export function PlanView({
   const tableHint = () => {
     if (tableNotice) return tableNotice;
     if (entry) return entry.id ? editText.renameHint : editText.addHint;
+    if (editingPredecessors) return scheduleText.dependencyHint;
     if (tabLeaves) return editText.tabLeaves;
     if (selectedCount > 1 && !canEditDuration) return editText.bulkCondition;
     return selectedCount ? editText.tabHint : editText.selectHint;
@@ -1443,7 +1636,10 @@ export function PlanView({
       {applyDialogOpen && <ApplyDialog wbs={wbs} language={language} />}
       {scheduleNotice && (
         <p role="status" className="notice">
-          {scheduleNotice}
+          {scheduleNotice.text}{" "}
+          <button type="button" onClick={() => openDetail(scheduleNotice.id)}>
+            {tracking.details}
+          </button>
         </p>
       )}
       {dependencyError && (
@@ -1484,6 +1680,7 @@ export function PlanView({
             detailTask.progress,
             detailTask.assignees,
           ])}
+          headingRef={detailHeading}
           task={detailTask}
           language={language}
           store={store}
@@ -1497,7 +1694,10 @@ export function PlanView({
           onEdit={(patch) =>
             wbs.edit({ kind: "schedule", id: detailTask.id, patch })
           }
-          onClose={() => setDetailId(undefined)}
+          onClose={() => {
+            setDetailId(undefined);
+            if (wbs.editable) focusTask.current = { id: detailTask.id };
+          }}
         />
       )}
       {detailTask &&
@@ -1532,11 +1732,29 @@ export function PlanView({
             calendar={config.calendar}
             language={language}
             disabled={disabled}
-            onEdit={(patch) =>
-              wbs.edit({ kind: "schedule", id: detailTask.id, patch })
-            }
+            onEdit={(patch) => {
+              if (wbs.edit({ kind: "schedule", id: detailTask.id, patch }))
+                focusDetail.current = "saved";
+            }}
           />
         )}
+      {detailTask && config && detailTask.status !== "cancelled" && (
+        <DependencyEditor
+          key={detailTask.id}
+          task={detailTask}
+          rows={planRows}
+          tasks={plan.tasks}
+          calendar={config.calendar}
+          language={language}
+          editable={
+            wbs.editable && Boolean(plan.scheduleFields?.dependencyText)
+          }
+          disabled={disabled}
+          onEdit={(dependencies) =>
+            updateDependencies(detailTask, dependencies)
+          }
+        />
+      )}
       {detailTask && wbs.editable && plan.settings && !scheduleEditable && (
         <p className="secondary">{scheduleText.missingFields}</p>
       )}
@@ -1848,13 +2066,13 @@ export function PlanView({
                   height={(endRow - firstRow) * rowHeight}
                   style={{ left, top: firstRow * rowHeight }}
                   className="chart-svg"
-                  onPointerCancel={() => {
-                    ganttDrag.current = undefined;
-                  }}
+                  onPointerCancel={() => changeGanttDrag(undefined)}
                   onPointerDown={(event) => {
                     if (
                       event.button !== 0 ||
                       disabled ||
+                      !config ||
+                      ganttDrag.current ||
                       !(event.target instanceof SVGElement)
                     )
                       return;
@@ -1863,25 +2081,34 @@ export function PlanView({
                       !task ||
                       (gesture !== "move" &&
                         gesture !== "resize" &&
-                        gesture !== "link")
+                        gesture !== "link" &&
+                        gesture !== "blocked")
                     )
                       return;
-                    ganttDrag.current = {
+                    const at = chartPoint(event);
+                    const pressed = plan.tasks.get(task);
+                    changeGanttDrag({
                       id: task,
-                      x: event.clientX,
-                      kind: gesture,
-                    };
+                      gesture,
+                      pointer: event.pointerId,
+                      from: at.x,
+                      at,
+                      reason:
+                        gesture === "blocked" && pressed
+                          ? dragBlock(pressed, parentIds.has(task))
+                          : undefined,
+                    });
                     event.currentTarget.setPointerCapture(event.pointerId);
                     event.preventDefault();
                   }}
+                  onPointerMove={(event) => {
+                    const current = ganttDrag.current;
+                    if (current?.pointer === event.pointerId)
+                      changeGanttDrag({ ...current, at: chartPoint(event) });
+                  }}
                   onPointerUp={(event) => {
-                    const bounds = event.currentTarget.getBoundingClientRect();
-                    finishGanttDrag(
-                      event.clientX,
-                      firstRow +
-                        Math.floor((event.clientY - bounds.top) / rowHeight),
-                      left + event.clientX - bounds.left,
-                    );
+                    if (ganttDrag.current?.pointer === event.pointerId)
+                      finishGanttDrag(chartPoint(event));
                   }}
                 >
                   <defs>
@@ -1967,48 +2194,67 @@ export function PlanView({
                     const slack = schedule?.slack.get(task.id);
                     const barClass = `task-bar${slack !== undefined && slack <= 0 ? " critical-bar" : ""}`;
                     const milestoneX = finish - dayWidth / 2;
-                    const draggable = Boolean(
-                      scheduleEditable &&
-                        !disabled &&
-                        !parentIds.has(task.id) &&
-                        !task.status &&
-                        (task.progress ?? 0) < 1 &&
-                        !task.fixedStart &&
-                        !task.fixedFinish &&
-                        (taskMode(task) === "manual" ||
-                          !keepsStoredDates(task)),
-                    );
+                    const canSchedule = scheduleEditable && !disabled && config;
+                    const block = dragBlock(task, parentIds.has(task.id));
+                    const draggable = Boolean(canSchedule && !block);
+                    const gesture = canSchedule
+                      ? block
+                        ? "blocked"
+                        : "move"
+                      : undefined;
+                    const barTitle = [
+                      barLabel,
+                      ...(milestone ? [scheduleText.milestone] : []),
+                      ...(canSchedule
+                        ? [
+                            block
+                              ? ganttText.block[block]
+                              : ganttText.moveHandle,
+                          ]
+                        : []),
+                    ].join(" · ");
                     const linkable =
-                      !disabled && plan.scheduleFields?.dependencyText;
+                      !disabled &&
+                      config &&
+                      plan.scheduleFields?.dependencyText;
+                    const linkClass =
+                      linkBlocked && task.id !== linkFrom
+                        ? linkBlocked(task.id)
+                          ? " link-blocked"
+                          : task.id === linkTarget
+                            ? " link-target link-hover"
+                            : " link-target"
+                        : "";
                     return [
-                      <g key={task.id}>
+                      <g
+                        key={task.id}
+                        className={`bar-group${movedPreview?.has(task.id) ? " bar-moving" : ""}${linkClass}`}
+                      >
                         {milestone ? (
                           <rect
                             className={`${barClass} milestone`}
                             data-task={task.id}
-                            data-gesture={draggable ? "move" : undefined}
+                            data-gesture={gesture}
                             x={milestoneX - 6}
                             y={y(index) - 6}
                             width={12}
                             height={12}
                             transform={`rotate(45 ${milestoneX} ${y(index)})`}
                           >
-                            <title>
-                              {barLabel} · {scheduleText.milestone}
-                            </title>
+                            <title>{barTitle}</title>
                           </rect>
                         ) : (
                           <rect
                             className={`${barClass}${depth ? " child-bar" : ""}`}
                             data-task={task.id}
-                            data-gesture={draggable ? "move" : undefined}
+                            data-gesture={gesture}
                             x={start}
                             y={y(index) - 8}
                             rx={4}
                             width={finish - start}
                             height={16}
                           >
-                            <title>{barLabel}</title>
+                            <title>{barTitle}</title>
                           </rect>
                         )}
                         {draggable && (
@@ -2020,7 +2266,9 @@ export function PlanView({
                             y={y(index) - 8}
                             width={5}
                             height={16}
-                          />
+                          >
+                            <title>{ganttText.resizeHandle}</title>
+                          </rect>
                         )}
                         {linkable && (
                           <circle
@@ -2030,16 +2278,67 @@ export function PlanView({
                             cx={finish + 5}
                             cy={y(index)}
                             r={5}
-                          />
+                          >
+                            <title>{ganttText.linkHandle}</title>
+                          </circle>
                         )}
                       </g>,
                     ];
                   })}
+                  {visible.flatMap(({ index }) => {
+                    const { id } = tasks[index].task;
+                    const bar = movedPreview?.get(id);
+                    if (!bar) return [];
+                    const start = x(bar.start) - left;
+                    const finish = x(bar.finish + 1) - left;
+                    const name = `drag-preview${id === drag?.id ? " dragged-bar" : ""}`;
+                    const center = finish - dayWidth / 2;
+                    return [
+                      schedule?.dates.get(id)?.milestone &&
+                      bar.start === bar.finish ? (
+                        <rect
+                          key={id}
+                          className={name}
+                          data-preview={id}
+                          x={center - 6}
+                          y={y(index) - 6}
+                          width={12}
+                          height={12}
+                          transform={`rotate(45 ${center} ${y(index)})`}
+                        />
+                      ) : (
+                        <rect
+                          key={id}
+                          className={name}
+                          data-preview={id}
+                          x={start}
+                          y={y(index) - 8}
+                          rx={4}
+                          width={finish - start}
+                          height={16}
+                        />
+                      ),
+                    ];
+                  })}
+                  {drag && linkSource && (
+                    <line
+                      className="link-preview"
+                      x1={x(linkSource.finish + 1) + 5 - left}
+                      y1={y(linkSource.row)}
+                      x2={drag.at.x - left}
+                      y2={
+                        linkTarget
+                          ? y(drag.at.row)
+                          : drag.at.clientY - drag.at.top
+                      }
+                    />
+                  )}
                 </svg>
               </div>
             </div>
           </div>
           <span ref={afterTable} className="focus-marker" tabIndex={-1} />
+          {dragTip()}
         </section>
       )}
     </section>

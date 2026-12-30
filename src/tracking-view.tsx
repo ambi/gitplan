@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type RefObject, useState } from "react";
 import type { Language } from "./messages";
 import type { PlanStore, Task } from "./plan";
 import type { ScheduleProblem } from "./schedule";
@@ -80,6 +80,7 @@ export const trackingMessages = {
 };
 
 export function TaskDetails({
+  headingRef,
   task,
   language,
   store,
@@ -93,6 +94,7 @@ export function TaskDetails({
   onEdit,
   onClose,
 }: {
+  headingRef: RefObject<HTMLHeadingElement | null>;
   task: Task;
   language: Language;
   store: PlanStore;
@@ -161,7 +163,9 @@ export function TaskDetails({
   return (
     <section className="wbs-panel task-details" aria-label={text.details}>
       <div className="wbs-actions">
-        <h3>{task.title}</h3>
+        <h3 ref={headingRef} tabIndex={-1}>
+          {task.title}
+        </h3>
         <button type="button" onClick={onClose}>
           {text.close}
         </button>

@@ -2409,6 +2409,8 @@ async function dragChart(
   });
   await view.cdp("Input.dispatchMouseEvent", {
     type: "mouseMoved",
+    // Chrome activates the pointer capture only for moves that name the button.
+    button: "left",
     buttons: 1,
     ...target,
   });
@@ -2468,6 +2470,219 @@ test("GNT-1: バーの移動、期間変更、依存のドラッグが表に反�
     expect(await view.evaluate("window.scheduleWrites")).toEqual([]);
   });
 });
+
+async function pointer(
+  view: Bun.WebView,
+  type: "mousePressed" | "mouseMoved" | "mouseReleased",
+  at: { x: number; y: number },
+) {
+  await view.cdp("Input.dispatchMouseEvent", {
+    type,
+    button: "left",
+    buttons: type === "mouseReleased" ? 0 : 1,
+    clickCount: type === "mouseMoved" ? 0 : 1,
+    ...at,
+  });
+}
+
+const chartTip = (view: Bun.WebView) =>
+  view.evaluate('document.querySelector(".gantt-tip")?.textContent ?? ""');
+const datesOf = (view: Bun.WebView, id: string) =>
+  view.evaluate(`(() => {
+    const { cells } = document.querySelector('[data-wbs-task="${id}"]').closest("tr");
+    return [cells[2].textContent, cells[3].textContent];
+  })()`);
+
+test("GNT-1: ドラッグ中の候補がドロップ後と一致し、Esc で開始前に戻る", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&gantt", url));
+    await connect(view, "fixture-schedule");
+    await clickButton(view, "Open project");
+    await waitForRows(view);
+    const bar = '[data-task="b"][data-gesture="move"]';
+    await view.scrollTo(bar);
+    const source = await elementCenter(view, bar);
+    const saturday = { x: source.x + 15, y: source.y };
+
+    await pointer(view, "mousePressed", source);
+    await pointer(view, "mouseMoved", saturday);
+    await expect
+      .poll(() => chartTip(view))
+      .toContain("Start 2027-01-12, finish 2027-01-12");
+    expect(await chartTip(view)).toContain("Adjusted to a working day.");
+    const preview = await elementCenter(view, '[data-preview="b"]');
+    expect(await datesOf(view, "b")).toEqual(["2027-01-08", "2027-01-08"]);
+
+    // Leaving the chart keeps the drag, so it can still be cancelled.
+    await pointer(view, "mouseMoved", { x: source.x + 60, y: 5 });
+    await expect.poll(() => chartTip(view)).not.toContain("Adjusted");
+    await view.press("Escape");
+    await expect.poll(() => chartTip(view)).toBe("");
+    await pointer(view, "mouseReleased", { x: source.x + 60, y: 5 });
+    expect(await datesOf(view, "b")).toEqual(["2027-01-08", "2027-01-08"]);
+    expect(
+      await view.evaluate(
+        '[...document.querySelectorAll("button")].find(({ textContent }) => textContent.startsWith("Undo")).disabled',
+      ),
+    ).toBe(true);
+
+    await pointer(view, "mousePressed", source);
+    await pointer(view, "mouseMoved", saturday);
+    await pointer(view, "mouseReleased", saturday);
+    await expect
+      .poll(() => datesOf(view, "b"))
+      .toEqual(["2027-01-12", "2027-01-12"]);
+    expect((await elementCenter(view, bar)).x).toBeCloseTo(preview.x, 0);
+  });
+}, 15_000);
+
+test("GNT-1、DEP-2: 接続中につなげる相手を示し、循環する相手には理由を示してつながない", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&gantt", url));
+    await connect(view, "fixture-schedule");
+    await clickButton(view, "Open project");
+    await waitForRows(view);
+    await setInput(view, 'input[aria-label="Review · Predecessors"]', "1");
+    await expect
+      .poll(() => datesOf(view, "b"))
+      .toEqual(["2027-01-12", "2027-01-12"]);
+    const handle = '[data-task="b"][data-gesture="link"]';
+    await view.scrollTo(handle);
+    expect(
+      await view.evaluate(`document.querySelector('${handle}').textContent`),
+    ).toContain("Drag to a successor");
+    const link = await elementCenter(view, handle);
+    const first = await elementCenter(view, '.task-bar[data-task="a"]');
+    const last = await elementCenter(view, '.task-bar[data-task="c"]');
+    const classOf = (id: string) =>
+      view.evaluate(
+        `document.querySelector('.task-bar[data-task="${id}"]').parentElement.getAttribute("class")`,
+      );
+
+    await pointer(view, "mousePressed", link);
+    await pointer(view, "mouseMoved", first);
+    await expect
+      .poll(() => chartTip(view))
+      .toContain("This would create a circular dependency.");
+    expect(await classOf("a")).toContain("link-blocked");
+    expect(await classOf("c")).toContain("link-target");
+    await pointer(view, "mouseMoved", last);
+    await expect
+      .poll(() => chartTip(view))
+      .toContain("Start “Publish” after “Review” finishes");
+    expect(await chartTip(view)).toContain("Start 2027-01-13");
+    await pointer(view, "mouseMoved", first);
+    await pointer(view, "mouseReleased", first);
+    await expect.poll(() => chartTip(view)).toBe("");
+    expect(
+      await view.evaluate(
+        "document.querySelector('input[aria-label=\"Preparation · Predecessors\"]').value",
+      ),
+    ).toBe("");
+    expect(await view.evaluate('document.querySelector("[role=alert]")')).toBe(
+      null,
+    );
+  });
+}, 15_000);
+
+test("DEP-1、SCH-3、UX-3: キーボードで詳細を開き、言葉で依存を選んで日付を固定する", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&gantt", url));
+    await connect(view, "fixture-schedule");
+    await clickButton(view, "Open project");
+    await waitForRows(view);
+    const focused = () =>
+      view.evaluate(
+        "document.activeElement.name || document.activeElement.textContent",
+      );
+    const tabTo = async (name: string) => {
+      for (let count = 0; count < 40; count++) {
+        if ((await focused()) === name) return;
+        await view.press("Tab");
+      }
+      throw new Error(`Could not reach ${name} with Tab`);
+    };
+    const column = 'input[aria-label="Review · Predecessors"]';
+    const predecessors = () =>
+      view.evaluate(`document.querySelector('${column}').value`);
+
+    await view.evaluate('document.querySelector("[data-wbs-task=b]").focus()');
+    for (const type of ["rawKeyDown", "keyUp"])
+      await view.cdp("Input.dispatchKeyEvent", {
+        type,
+        key: "F10",
+        code: "F10",
+        windowsVirtualKeyCode: 121,
+        modifiers: 8,
+      });
+    await view.press("Enter");
+    await expect.poll(focused).toBe("Review");
+    await tabTo("predecessor");
+    for (const letter of "Prep") await view.press(letter);
+    await view.press("Tab");
+    await view.press("Enter");
+    await expect.poll(predecessors).toBe("1FS");
+    await expect.poll(focused).toBe("predecessor");
+    expect(await datesOf(view, "b")).toEqual(["2027-01-12", "2027-01-12"]);
+
+    const type = 'select[aria-label="1 Preparation · Dependency type"]';
+    expect(
+      await view.evaluate(
+        `document.querySelector('${type}').selectedOptions[0].textContent`,
+      ),
+    ).toBe("Start after the predecessor finishes (FS)");
+    await view.evaluate(`(() => {
+      const select = document.querySelector('${type}');
+      select.value = "SS";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await expect.poll(predecessors).toBe("1SS");
+    await setInput(
+      view,
+      'input[aria-label="1 Preparation · Lag (workdays)"]',
+      "2",
+    );
+    await expect.poll(predecessors).toBe("1SS+2d");
+    expect(await datesOf(view, "b")).toEqual(["2027-01-13", "2027-01-13"]);
+
+    await view.evaluate(`(() => {
+      const select = document.querySelector('select[name="fixedDate"]');
+      select.value = "fixedStart";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await setInput(
+      view,
+      '.task-schedule-editor input[type="date"]',
+      "2027-01-15",
+    );
+    await tabTo("Update schedule");
+    await view.press("Enter");
+    await expect
+      .poll(() => datesOf(view, "b"))
+      .toEqual(["2027-01-15", "2027-01-15"]);
+    await expect.poll(focused).toBe("Review");
+
+    await view.scrollTo('.task-bar[data-task="b"]');
+    const pressed = await elementCenter(view, '.task-bar[data-task="b"]');
+    await pointer(view, "mousePressed", pressed);
+    await expect
+      .poll(() => chartTip(view))
+      .toContain("This task has a fixed date.");
+    await pointer(view, "mouseReleased", pressed);
+
+    await clickButton(view, "Close details");
+    await expect
+      .poll(() => view.evaluate("document.activeElement.dataset.wbsTask"))
+      .toBe("b");
+    expect(
+      await view.evaluate(`(() => {
+        const input = document.querySelector('${column}').getBoundingClientRect();
+        const row = document.querySelector('${column}').closest("tr").getBoundingClientRect();
+        return input.top >= row.top && input.bottom <= row.bottom;
+      })()`),
+    ).toBe(true);
+  });
+}, 20_000);
 
 test("TRK-1〜3、EDT-3: 仮の終了日から詳細へ移動し、実績と担当者を確認して反映する", async () => {
   await withApp(async (view, url) => {
