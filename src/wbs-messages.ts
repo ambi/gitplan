@@ -61,22 +61,43 @@ const ja = {
   columnUp: (name: string) => `${name}を上へ移動`,
   columnDown: (name: string) => `${name}を下へ移動`,
   resetColumns: "デフォルトに戻す",
-  applyMode: "反映方式",
-  manual: "手動",
-  automatic: "自動",
-  review: "反映内容を確認",
+  applyMode: "GitHub への反映",
+  manual: "手動 · 確認してから反映",
+  automatic: "自動 · 編集が 2 秒止まったら反映",
+  awaitingAutomatic: "自動反映を待機中",
+  awaitingConflicts: "競合の解決待ち",
+  applyStopped: "反映に失敗しました",
+  discardAfterApply: "未反映の変更は、反映が終わるか止まると破棄できます。",
+  review: "確認して GitHub に反映",
   retry: "反映を再試行",
-  apply: "了承して GitHub に反映",
+  apply: "GitHub に反映",
   preview: "GitHub に反映する変更",
-  addChange: (title: string, repository: string, parent: string) =>
-    `追加「${title}」 · ${repository} · ${parent}`,
-  removeChange: (title: string) => `Project から外す「${title}」`,
-  renameChange: (from: string, to: string) =>
-    `名前を変更「${from}」 → 「${to}」`,
-  parentChange: (title: string, parent: string) =>
-    `親を変更「${title}」 → ${parent}`,
-  orderChange: (parent: string, order: string) =>
-    `${parent}の順序を変更 · ${order}`,
+  target: (title: string, number: number) =>
+    `反映先: GitHub Project「${title}」 #${number}`,
+  changedField: "項目",
+  before: "変更前",
+  after: "変更後",
+  repository: "リポジトリ",
+  status: "状態",
+  childOrder: "タスクの順序",
+  changeKind: { add: "追加", remove: "Project から外す" },
+  reviewChanged:
+    "GitHub の更新を取り込んだため、変更の内容が変わりました。確認してから、もう一度反映してください。",
+  discard: "未反映の変更をすべて破棄…",
+  discardTitle: "未反映の変更をすべて破棄しますか？",
+  discardConfirm: "すべて破棄",
+  discardWarning:
+    "次の変更を破棄します。取り消し履歴も消えるため、元に戻せません。",
+  nothingToDiscard: "破棄できる変更はありません。",
+  appliedKept: "反映済みの変更は GitHub に残ります。",
+  createdKept: (issues: string) =>
+    `作成済みの Issue は、Project に追加されないままリポジトリに残ります: ${issues}`,
+  uncertainKept: (issues: string) =>
+    `作成できたか確認できていない Issue は、リポジトリに残っている可能性があります: ${issues}`,
+  calculatedKept: (count: number) =>
+    `稼働カレンダーから計算した日程の差分 ${count} 件は、未反映のまま残ります。`,
+  dateConflictsKept: (count: number) =>
+    `GitHub で変更された自動タスクの日付 ${count} 件は、破棄した後に扱いを選んでください。`,
   conflicts: "GitHub と競合する変更",
   keepLocal: "この画面の値を残す",
   keepRemote: "GitHub の値を残す",
@@ -162,19 +183,44 @@ const en: typeof ja = {
   columnUp: (name) => `Move ${name} up`,
   columnDown: (name) => `Move ${name} down`,
   resetColumns: "Reset to defaults",
-  applyMode: "Apply mode",
-  manual: "Manual",
-  automatic: "Automatic",
-  review: "Review changes",
+  applyMode: "Apply to GitHub",
+  manual: "Manual · after you review",
+  automatic: "Automatic · 2 seconds after the last edit",
+  awaitingAutomatic: "Waiting to apply automatically",
+  awaitingConflicts: "Waiting for you to resolve conflicts",
+  applyStopped: "Could not finish applying",
+  discardAfterApply:
+    "You can discard pending changes once applying finishes or stops.",
+  review: "Review and apply",
   retry: "Retry applying changes",
   apply: "Apply to GitHub",
   preview: "Changes to apply to GitHub",
-  addChange: (title, repository, parent) =>
-    `Add “${title}” · ${repository} · ${parent}`,
-  removeChange: (title) => `Remove “${title}” from project`,
-  renameChange: (from, to) => `Rename “${from}” to “${to}”`,
-  parentChange: (title, parent) => `Move “${title}” under ${parent}`,
-  orderChange: (parent, order) => `Reorder ${parent} · ${order}`,
+  target: (title, number) =>
+    `Destination: GitHub project “${title}” #${number}`,
+  changedField: "Field",
+  before: "Before",
+  after: "After",
+  repository: "Repository",
+  status: "Status",
+  childOrder: "Task order",
+  changeKind: { add: "Add", remove: "Remove from project" },
+  reviewChanged:
+    "Updates from GitHub altered these changes. Review them, then apply again.",
+  discard: "Discard all pending changes…",
+  discardTitle: "Discard all pending changes?",
+  discardConfirm: "Discard all",
+  discardWarning:
+    "These changes and the undo history will be discarded. You cannot get them back.",
+  nothingToDiscard: "There are no changes to discard.",
+  appliedKept: "Changes already applied stay in GitHub.",
+  createdKept: (issues) =>
+    `Issues already created stay in their repository without being added to the project: ${issues}`,
+  uncertainKept: (issues) =>
+    `Issues whose creation could not be confirmed may remain in their repository: ${issues}`,
+  calculatedKept: (count) =>
+    `${count} schedule differences calculated from the work calendar stay pending.`,
+  dateConflictsKept: (count) =>
+    `${count} automatic task dates changed in GitHub still need your choice after discarding.`,
   conflicts: "Changes that conflict with GitHub",
   keepLocal: "Keep this browser’s value",
   keepRemote: "Keep GitHub’s value",

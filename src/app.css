@@ -958,3 +958,55 @@ main {
 .command-palette li button {
   text-align: start;
 }
+
+.apply-dialog {
+  width: min(52rem, 94vw);
+  max-height: 85vh;
+  padding-block-end: 0;
+}
+.apply-dialog h3 {
+  margin: 0 0 0.5rem;
+}
+.plan .apply-dialog p {
+  margin-block: 0.5rem;
+}
+.apply-dialog .change-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+.change-table :is(th, td) {
+  padding: 0.35rem 0.5rem;
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.change-table tbody th[scope="row"] {
+  padding-inline-start: 1.25rem;
+  color: var(--muted);
+  font-weight: 400;
+}
+.change-table th[scope="rowgroup"] {
+  border-top: 1px solid var(--line);
+  background: var(--soft);
+}
+.change-kind {
+  margin-inline-start: 0.75rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.command-palette.apply-dialog ul {
+  padding-inline-start: 1.25rem;
+  list-style: disc;
+}
+.apply-dialog-actions {
+  position: sticky;
+  bottom: 0;
+  padding-block: 0.75rem;
+  background: var(--paper);
+}
+.danger {
+  border-color: #8b2927;
+  background: #8b2927;
+  color: #fff;
+}

@@ -17,6 +17,7 @@ import { scheduleValues } from "./schedule-fields";
 import {
   type ApplyMode,
   changeDraft,
+  discardDraft,
   type ColumnLayout,
   type Conflict,
   type Draft,
@@ -174,6 +175,9 @@ export function useWbs(opened: Plan, store: PlanStore) {
   const [syncProblem, setSyncProblem] = useState<Problem>();
   const [autoAt, setAutoAt] = useState<number>();
   const [review, setReview] = useState<string>();
+  const [reviewChanged, setReviewChanged] = useState(false);
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const [applyFailed, setApplyFailed] = useState(false);
   const [applying, setApplying] = useState(false);
   const [rejectedCycle, setRejectedCycle] = useState<string[]>();
   const [rateUntil, setRateUntil] = useState(0);
@@ -309,39 +313,40 @@ export function useWbs(opened: Plan, store: PlanStore) {
     }
   }
 
-  useEffect(() => {
-    function update() {
-      const signal = lifetime.current?.signal;
-      if (
-        !signal ||
-        signal.aborted ||
-        !ready ||
-        writing.current ||
-        refresh.current ||
-        document.hidden ||
-        Date.now() < retryAt.current
-      )
-        return;
-      refresh.current = (async () => {
-        try {
-          const remote = await store.readPlan(opened.project, signal);
-          if (signal.aborted) return;
-          if (remote.viewerId !== opened.viewerId)
-            throw new GitHubError("permissions");
-          void savePlanCache(remote).catch(() => {});
-          setPlan(remote);
-          await commit(mergeRemoteDraft(latest.current, snapshot(remote)));
-          setSyncProblem(undefined);
-        } catch (error) {
-          if (!signal.aborted) {
-            recordRate(error);
-            setSyncProblem(failure(error));
-          }
-        } finally {
-          refresh.current = undefined;
+  function update() {
+    const signal = lifetime.current?.signal;
+    if (
+      !signal ||
+      signal.aborted ||
+      !ready ||
+      writing.current ||
+      refresh.current ||
+      document.hidden ||
+      Date.now() < retryAt.current
+    )
+      return;
+    refresh.current = (async () => {
+      try {
+        const remote = await store.readPlan(opened.project, signal);
+        if (signal.aborted) return;
+        if (remote.viewerId !== opened.viewerId)
+          throw new GitHubError("permissions");
+        void savePlanCache(remote).catch(() => {});
+        setPlan(remote);
+        await commit(mergeRemoteDraft(latest.current, snapshot(remote)));
+        setSyncProblem(undefined);
+      } catch (error) {
+        if (!signal.aborted) {
+          recordRate(error);
+          setSyncProblem(failure(error));
         }
-      })();
-    }
+      } finally {
+        refresh.current = undefined;
+      }
+    })();
+  }
+
+  useEffect(() => {
     const timer = window.setInterval(update, 60_000);
     window.addEventListener("focus", update);
     document.addEventListener("visibilitychange", update);
@@ -355,6 +360,25 @@ export function useWbs(opened: Plan, store: PlanStore) {
   const editable = ready && plan.canInitialize;
   const changes = useMemo(() => desiredChanges(draft, plan), [draft, plan]);
   const applyMode = draft.applyMode ?? "manual";
+  const reviewing =
+    review !== undefined && changes.length > 0 && draft.conflicts.length === 0;
+  const discard = useMemo(() => {
+    if (!confirmingDiscard) return undefined;
+    const discarded = discardDraft(draft);
+    const known = new Set(draft.base.map(({ id }) => id));
+    return {
+      changes: changesBetween(draft.base, draft.tasks),
+      // Issues that stay in GitHub without being added to the Project.
+      created: draft.tasks.filter(
+        ({ id, number }) => number > 0 && !known.has(id),
+      ),
+      uncertain: draft.tasks.filter(({ id }) =>
+        Object.hasOwn(draft.creations, id),
+      ),
+      calculated: desiredChanges(discarded, plan).length,
+      dateConflicts: discarded.conflicts.length,
+    };
+  }, [confirmingDiscard, draft, plan]);
 
   function scheduleApply() {
     if (latest.current.applyMode === "automatic") {
@@ -470,6 +494,49 @@ export function useWbs(opened: Plan, store: PlanStore) {
     }
   }
 
+  async function discardChanges() {
+    const signal = lifetime.current?.signal;
+    if (!editable || !signal || signal.aborted || writing.current) return;
+    writing.current = true;
+    setApplying(true);
+    try {
+      await refresh.current;
+      if (latest.current.pendingWrite) {
+        // The last write may have succeeded without a response. Without this
+        // check, its result would later look like someone else's change.
+        const remote = await store.readPlan(opened.project, signal);
+        signal.throwIfAborted();
+        if (remote.viewerId !== opened.viewerId)
+          throw new GitHubError("permissions");
+        setPlan(remote);
+        await commit(mergeRemoteDraft(latest.current, snapshot(remote)));
+      }
+      const previous = latest.current;
+      try {
+        await commit(discardDraft(previous));
+      } catch (error) {
+        latest.current = previous;
+        setDraft(previous);
+        throw error;
+      }
+      setAutoAt(undefined);
+      setReview(undefined);
+      setConfirmingDiscard(false);
+      setApplyFailed(false);
+      setRejectedCycle(undefined);
+      if (Date.now() >= retryAt.current) setProblem(undefined);
+    } catch (error) {
+      if (!signal.aborted) {
+        recordRate(error);
+        setProblem(failure(error));
+      }
+    } finally {
+      writing.current = false;
+      if (!signal.aborted) setApplying(false);
+    }
+    update();
+  }
+
   async function apply(automatic = false) {
     const signal = lifetime.current?.signal;
     const account = opened.viewerId;
@@ -486,6 +553,8 @@ export function useWbs(opened: Plan, store: PlanStore) {
     writing.current = true;
     setApplying(true);
     setProblem(undefined);
+    setApplyFailed(false);
+    setReviewChanged(false);
     try {
       await refresh.current;
       await commit(latest.current);
@@ -506,10 +575,12 @@ export function useWbs(opened: Plan, store: PlanStore) {
             ? approvalKey(latest.current, remote)
             : undefined,
         );
+        setReviewChanged(true);
         return;
       }
       if (cyclicTasks(latest.current.tasks)) {
         setProblem("cycle");
+        setApplyFailed(true);
         return;
       }
 
@@ -607,6 +678,7 @@ export function useWbs(opened: Plan, store: PlanStore) {
       if (!signal.aborted) {
         recordRate(error);
         setProblem(failure(error));
+        setApplyFailed(true);
       }
     } finally {
       writing.current = false;
@@ -620,7 +692,8 @@ export function useWbs(opened: Plan, store: PlanStore) {
       applyMode !== "automatic" ||
       !editable ||
       applying ||
-      review ||
+      reviewing ||
+      confirmingDiscard ||
       clock < rateUntil
     )
       return;
@@ -650,10 +723,19 @@ export function useWbs(opened: Plan, store: PlanStore) {
     changes,
     problem,
     syncProblem,
-    reviewing: review !== undefined,
+    reviewing,
+    reviewChanged,
+    applyFailed,
+    waiting: applyMode === "automatic" && autoAt !== undefined,
+    discard,
+    confirmDiscard: setConfirmingDiscard,
+    discardChanges,
     rateBlocked: clock < rateUntil,
     rateUntil,
-    review: () => setReview(approvalKey(latest.current, plan)),
+    review: () => {
+      setReviewChanged(false);
+      setReview(approvalKey(latest.current, plan));
+    },
     closeReview: () => setReview(undefined),
     apply: () => apply(),
     applyMode,

@@ -31,6 +31,7 @@ const fixture = `
   window.wbsWrites = [];
   window.issueSearchVisible = false;
   window.limitOrder = false;
+  window.loseFieldWrite = false;
   if (wbsScenario) {
     const schedule = window.setInterval;
     window.setInterval = (callback, ms, ...args) => {
@@ -216,6 +217,10 @@ const fixture = `
             ? { name: ({ "m-auto": "asap", "m-late": "alap", "m-manual": "manual" })[input.value.singleSelectOptionId] } : input.value;
           issue.schedule[input.fieldId] = value;
           window.scheduleWrites.push([input.fieldId, issue.id, input.value]);
+          if (window.loseFieldWrite) {
+            window.loseFieldWrite = false;
+            throw new TypeError("The field was saved but the response was lost");
+          }
           return response({ updateProjectV2ItemFieldValue: { projectV2Item: { id: input.itemId } } });
         }
         if (trackingScenario && query.includes("clearProjectV2ItemFieldValue(")) {
@@ -1457,7 +1462,7 @@ test("WBS-1、WBS-4、SYN-2: 表の編集と履歴を復元し、確認後に子
       "Not applied to GitHub yet",
     );
     await clickButton(view, "Remove from project");
-    await clickButton(view, "Review changes");
+    await clickButton(view, "Review and apply");
     expect(await view.evaluate("window.wbsWrites")).toEqual([]);
     await clickButton(view, "Apply to GitHub");
     await expect
@@ -1473,12 +1478,12 @@ test("SYN-1、SYN-3: 反映直前に競合を検出し、作成済みか分か�
     await enterName(view, "Local name");
     await taskKey(view, "c", "Enter");
     await enterName(view, "New task");
-    await clickButton(view, "Review changes");
+    await clickButton(view, "Review and apply");
     await view.evaluate('window.changeTitle("Remote name")');
     await clickButton(view, "Apply to GitHub");
     await clickButton(view, "Keep GitHub’s value · Remote name");
     expect(await view.evaluate("window.wbsWrites")).toEqual([]);
-    await clickButton(view, "Review changes");
+    await clickButton(view, "Review and apply");
     await clickButton(view, "Apply to GitHub");
     await expect
       .poll(() => view.evaluate("document.body.textContent"))
@@ -2027,7 +2032,7 @@ test("SYN-1、SYN-3: フォーカスと定期更新で読み込み、利用上�
       .toBe("Scheduled update");
     await taskKey(view, "b", "Tab");
     await taskKey(view, "c", "ArrowUp", true);
-    await clickButton(view, "Review changes");
+    await clickButton(view, "Review and apply");
     await view.evaluate("window.limitOrder = true");
     await clickButton(view, "Apply to GitHub");
     await expect
@@ -2053,6 +2058,206 @@ test("SYN-1、SYN-3: フォーカスと定期更新で読み込み、利用上�
         ),
       )
       .toEqual(["c", "a", "b"]);
+  });
+}, 20_000);
+
+const applyStatus = (view: Bun.WebView) =>
+  view.evaluate(
+    "document.querySelector('.wbs-toolbar [role=status]')?.textContent ?? ''",
+  );
+
+// Each row of the open dialog, with cells joined by " | ".
+const dialogRows = (view: Bun.WebView) =>
+  view.evaluate(
+    `[...document.querySelectorAll(".apply-dialog tbody tr")].map(row => [...row.cells].map(cell => cell.textContent).join(" | "))`,
+  );
+
+const dialogText = (view: Bun.WebView) =>
+  view.evaluate('document.querySelector(".apply-dialog")?.textContent ?? ""');
+
+async function applyAutomatically(view: Bun.WebView) {
+  await view.evaluate(`(() => {
+    const mode = document.querySelector("select:has(option[value=automatic])");
+    mode.value = "automatic";
+    mode.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+}
+
+test("SYN-4、SYN-5: タスクごとの変更前後を確認し、途中で止まった反映の残りを破棄する", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await taskKey(view, "b", "Tab");
+    await taskKey(view, "c", "ArrowUp", true);
+    await clickButton(view, "Review and apply");
+    await expect
+      .poll(() => dialogRows(view))
+      .toEqual([
+        "Review #2",
+        "Parent | Top level | Preparation",
+        "Top level",
+        "Task order | Preparation → Review → Publish | Publish → Preparation",
+      ]);
+    expect(await dialogText(view)).toContain("“Release plan” #7");
+    await view.evaluate("window.limitOrder = true");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => applyStatus(view), { timeout: 5000 })
+      .toBe("Could not finish applying · 1 pending changes");
+
+    await clickButton(view, "Retry applying changes");
+    await clickButton(view, "Discard all pending changes…");
+    await expect
+      .poll(() => dialogText(view))
+      .toContain("Changes already applied stay in GitHub");
+    expect(await dialogRows(view)).toEqual([
+      "Top level",
+      "Task order | Preparation → Publish | Publish → Preparation",
+    ]);
+    await clickButton(view, "Discard all");
+    await expect.poll(() => applyStatus(view)).toBe("No pending changes.");
+    const applied = ["1 Preparation", "1.1 Review", "2 Publish"];
+    expect(await outline(view)).toEqual(applied);
+    expect(await view.evaluate("window.wbsWrites")).toEqual(["link:a:b"]);
+
+    // The mock GitHub resets on reload, so read what this browser stored.
+    expect(
+      await view.evaluate(`new Promise(resolve => {
+        const request = indexedDB.open("gitplan");
+        request.onsuccess = () => {
+          const db = request.result;
+          const get = db.transaction("wbs").objectStore("wbs").get('["test-account","project"]');
+          get.onsuccess = () => {
+            db.close();
+            const { tasks, past, future } = get.result;
+            resolve([tasks.find(task => task.id === "b").parent, past.length, future.length]);
+          };
+        };
+      })`),
+    ).toEqual(["a", 0, 0]);
+  });
+}, 20_000);
+
+test("SYN-5: 破棄した変更は、計画を開き直しても戻らない", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await taskKey(view, "a", "F2");
+    await enterName(view, "Discarded name");
+    await clickButton(view, "Review and apply");
+    await clickButton(view, "Discard all pending changes…");
+    await clickButton(view, "Discard all");
+    await expect.poll(() => applyStatus(view)).toBe("No pending changes.");
+    await openWbs(view, url);
+    await expect.poll(() => applyStatus(view)).toBe("No pending changes.");
+    expect(await outline(view)).toEqual([
+      "1 Preparation",
+      "2 Review",
+      "3 Publish",
+    ]);
+  });
+}, 20_000);
+
+test("SYN-4: 確認中に GitHub の値が変わったら、書き込まずに確認し直す", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await taskKey(view, "a", "ArrowDown", true);
+    await taskKey(view, "a", "Tab");
+    await clickButton(view, "Review and apply");
+    await view.evaluate('window.changeTitle("Remote name")');
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => dialogText(view))
+      .toContain("Updates from GitHub altered these changes");
+    expect(await dialogRows(view)).toContain("Remote name #1");
+    expect(await view.evaluate("window.wbsWrites")).toEqual([]);
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("window.wbsWrites"), { timeout: 5000 })
+      .toContain("link:b:a");
+  });
+}, 20_000);
+
+test("SYN-3、SYN-5: 自動反映の待機を示し、競合の一覧から破棄した変更は書き込まない", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await applyAutomatically(view);
+    await taskKey(view, "a", "F2");
+    await enterName(view, "Local name");
+    await expect
+      .poll(() => applyStatus(view))
+      .toBe("Waiting to apply automatically · 1 pending changes");
+    await view.evaluate('window.changeTitle("Remote name")');
+    await expect
+      .poll(() => applyStatus(view), { timeout: 6000 })
+      .toBe("Waiting for you to resolve conflicts · 1 pending changes");
+    await clickButton(view, "Discard all pending changes…");
+    await expect
+      .poll(() => dialogRows(view))
+      .toEqual(["Local name #1", "Task name | Remote name | Local name"]);
+    await clickButton(view, "Discard all");
+    await expect.poll(() => applyStatus(view)).toBe("No pending changes.");
+    await Bun.sleep(2500);
+    expect(await view.evaluate("window.wbsWrites")).toEqual([]);
+    expect(await outline(view)).toEqual([
+      "1 Remote name",
+      "2 Review",
+      "3 Publish",
+    ]);
+  });
+}, 25_000);
+
+test("SYN-5: 作成できたか分からない Issue を示してから破棄する", async () => {
+  await withApp(async (view, url) => {
+    await openWbs(view, url);
+    await taskKey(view, "c", "Enter");
+    await enterName(view, "New task");
+    await clickButton(view, "Review and apply");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => applyStatus(view), { timeout: 5000 })
+      .toContain("Could not finish applying");
+    await clickButton(view, "Retry applying changes");
+    await clickButton(view, "Discard all pending changes…");
+    await expect
+      .poll(() => dialogText(view))
+      .toContain("may remain in their repository: New task (octo/plan)");
+    await clickButton(view, "Discard all");
+    await expect.poll(() => applyStatus(view)).toBe("No pending changes.");
+    expect(await outline(view)).toEqual([
+      "1 Preparation",
+      "2 Review",
+      "3 Publish",
+    ]);
+  });
+}, 20_000);
+
+test("SYN-5: 応答を失った書き込みを確かめてから破棄し、自分の書き込みを競合にしない", async () => {
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&gantt", url));
+    await connect(view, "fixture-discard");
+    await clickButton(view, "Open project");
+    await waitForRows(view);
+    await clickButton(view, "Review and apply");
+    await view.evaluate("window.loseFieldWrite = true");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => applyStatus(view), { timeout: 5000 })
+      .toContain("Could not finish applying");
+    expect(await view.evaluate("window.scheduleWrites")).toEqual([
+      ["start", "b", { date: "2027-01-08" }],
+    ]);
+    await taskKey(view, "c", "F2");
+    await enterName(view, "Local name");
+    await clickButton(view, "Retry applying changes");
+    await clickButton(view, "Discard all pending changes…");
+    await expect
+      .poll(() => dialogText(view))
+      .toContain("calculated from the work calendar stay pending");
+    await clickButton(view, "Discard all");
+    await expect.poll(() => applyStatus(view)).toMatch(/^\d+ pending changes$/);
+    expect(await outline(view)).toContain("3 Publish");
+    expect(
+      await view.evaluate('Boolean(document.querySelector("#wbs-conflicts"))'),
+    ).toBe(false);
   });
 }, 20_000);
 
@@ -2128,7 +2333,7 @@ test("CAL-1、SCH-1、DEP-1、DEP-2: 稼働日とラグを表に反映し、確�
     ).toBe("");
     expect(await view.evaluate("window.scheduleWrites.length")).toBe(1);
 
-    await clickButton(view, "Review changes");
+    await clickButton(view, "Review and apply");
     await clickButton(view, "Apply to GitHub");
     await expect
       .poll(() => view.evaluate("window.scheduleWrites.slice(1)"), {
@@ -2307,7 +2512,7 @@ test("TRK-1〜3、EDT-3: 仮の終了日から詳細へ移動し、実績と担�
     await setInput(view, ".task-details input[type=date]", "2027-01-12");
     await clickButton(view, "Complete task");
     expect(await view.evaluate("window.scheduleWrites")).toEqual([]);
-    await clickButton(view, "Review changes");
+    await clickButton(view, "Review and apply");
     await clickButton(view, "Apply to GitHub");
     await expect
       .poll(() => view.evaluate("window.scheduleWrites"), { timeout: 15_000 })
@@ -2328,7 +2533,7 @@ test("TRK-1〜3、EDT-3: 仮の終了日から詳細へ移動し、実績と担�
       )
       .toBe("No pending changes.");
     await clickButton(view, "Reopen task");
-    await clickButton(view, "Review changes");
+    await clickButton(view, "Review and apply");
     await clickButton(view, "Apply to GitHub");
     await expect
       .poll(() => view.evaluate("window.scheduleWrites.slice(-2)"), {
