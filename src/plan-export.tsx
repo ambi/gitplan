@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { isoDate } from "./dates";
 import type { TaskRow } from "./plan";
-import type { ticks, timeline } from "./timeline";
+import type { offDays, ticks, timeline } from "./timeline";
 
 type Props = {
   kind: "print" | "svg";
@@ -12,6 +12,9 @@ type Props = {
   cell: (id: string, row: TaskRow) => string;
   geometry: ReturnType<typeof timeline>;
   markers: ReturnType<typeof ticks>;
+  /** Single days are too narrow for a full date. */
+  dayLabel?: (day: number) => { date: string; weekday: string };
+  daysOff: ReturnType<typeof offDays>;
   first: number;
   end: number;
   dayWidth: number;
@@ -30,6 +33,8 @@ export function PlanExport({
   cell,
   geometry,
   markers,
+  dayLabel,
+  daysOff,
   first,
   end,
   dayWidth,
@@ -175,6 +180,16 @@ export function PlanExport({
               height={height - 36}
               overflow="hidden"
             >
+              {daysOff.map(({ day, length, holiday }) => (
+                <rect
+                  key={day}
+                  x={x(day)}
+                  y={26}
+                  width={x(day + length) - x(day)}
+                  height={height - 62}
+                  fill={holiday ? "#f8e4e0" : "#e9efec"}
+                />
+              ))}
               {markers.map(({ day, date }) => (
                 <g key={day}>
                   <line
@@ -183,9 +198,18 @@ export function PlanExport({
                     y2={height - 36}
                     stroke="#d9e4df"
                   />
-                  <text x={x(day) + 3} y="17">
-                    {isoDate(day) ?? date.toISOString().slice(0, 10)}
-                  </text>
+                  {dayLabel ? (
+                    <text x={x(day) + 3} y="11" fontSize="10">
+                      {dayLabel(day).date}
+                      <tspan x={x(day) + 3} dy="11">
+                        {dayLabel(day).weekday}
+                      </tspan>
+                    </text>
+                  ) : (
+                    <text x={x(day) + 3} y="17">
+                      {isoDate(day) ?? date.toISOString().slice(0, 10)}
+                    </text>
+                  )}
                 </g>
               ))}
               <svg

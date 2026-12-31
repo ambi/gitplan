@@ -11,9 +11,11 @@ import {
   type Plan,
   type PlanSettings,
   type PlanStore,
+  type Task,
 } from "./plan";
 import { calculateSchedule, keepsStoredDates, taskMode } from "./schedule";
 import { scheduleValues } from "./schedule-fields";
+import type { Scale } from "./timeline";
 import {
   type ApplyMode,
   changeDraft,
@@ -396,34 +398,31 @@ export function useWbs(opened: Plan, store: PlanStore) {
     else scheduleApply();
   }
 
+  /** The circular dependency that an edit would add, if any. */
+  function newCycle(before: Task[], after: Task[]) {
+    const config = plan.settings?.config;
+    if (!config || after === before) return undefined;
+    const cycles = (tasks: Task[]) =>
+      calculateSchedule(taskMap(tasks), config.calendar).cycles;
+    const previous = cycles(before);
+    return cycles(after).find(
+      (path) =>
+        !previous.some(
+          (known) =>
+            known.length === path.length &&
+            known.every((id) => path.includes(id)),
+        ),
+    );
+  }
+
   function edit(action: Edit) {
     if (!editable || writing.current || latest.current.conflicts.length)
       return false;
     const current = latest.current;
     const tasks = editTasks(current.tasks, action);
-    const config = plan.settings?.config;
-    if (config && tasks !== current.tasks) {
-      const previous = calculateSchedule(
-        taskMap(current.tasks),
-        config.calendar,
-      ).cycles;
-      const cycle = calculateSchedule(
-        taskMap(tasks),
-        config.calendar,
-      ).cycles.find(
-        (path) =>
-          !previous.some(
-            (known) =>
-              known.length === path.length &&
-              known.every((id) => path.includes(id)),
-          ),
-      );
-      if (cycle) {
-        setRejectedCycle(cycle);
-        return false;
-      }
-    }
-    setRejectedCycle(undefined);
+    const cycle = newCycle(current.tasks, tasks);
+    setRejectedCycle(cycle);
+    if (cycle) return false;
     const next = changeDraft(current, tasks);
     if (next === current) return true;
     setReview(undefined);
@@ -752,11 +751,17 @@ export function useWbs(opened: Plan, store: PlanStore) {
         void commit({ ...latest.current, columnLayout });
       }
     },
+    setScale: (scale: Scale) => {
+      if (ready && !writing.current) void commit({ ...latest.current, scale });
+    },
     edit,
+    cycleAfter: (action: Edit) =>
+      newCycle(draft.tasks, editTasks(draft.tasks, action)),
     undo,
     choose,
     chooseAutomaticDates,
     saveCalendar,
     rejectedCycle,
+    dismissCycle: () => setRejectedCycle(undefined),
   };
 }

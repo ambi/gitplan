@@ -13,6 +13,8 @@ type Messages = {
   chooseTarget: string;
   link: (from: string, to: string) => string;
   escape: string;
+  weeklyOff: string;
+  holiday: string;
   reason: Record<DragReason, string>;
   block: Record<DragBlock, string>;
   linkBlock: Record<LinkBlock, string>;
@@ -30,12 +32,14 @@ export const ganttMessages: Record<Language, Messages> = {
     outOfRange: "日付の範囲を超えるため、ここには置けません。",
     chooseTarget: "後続にするタスクのバーにドロップします。",
     link: (from, to) => `「${from}」が終わったら「${to}」を開始`,
-    escape: "Esc で取り消し",
+    escape: "Esc でキャンセル",
+    weeklyOff: "休みの曜日",
+    holiday: "休日",
     reason: {
       holiday: "休日を避けて、稼働日に合わせます。",
       minimum: "期間は 1 稼働日より短くできません。",
       dependency: "先行タスクとの依存を守るため、希望の日より後になります。",
-      planStart: "計画の開始日より前には置けません。",
+      planStart: "プランの開始日より前には置けません。",
       constraint: "タスクの日付の制約があるため、希望の日に置けません。",
       latest:
         "「できるだけ遅く」配置するタスクのため、希望の日より後になります。",
@@ -45,7 +49,7 @@ export const ganttMessages: Record<Language, Messages> = {
       conflict:
         "先行タスクとの依存に合いません。手動のタスクは指定した日に置きます。",
       noAnchor:
-        "計画の開始日か終了日が未設定のため、自動タスクの日程は動きません。",
+        "プランの開始日か終了日が未設定のため、自動タスクの日程は動きません。",
     },
     block: {
       summary:
@@ -77,6 +81,8 @@ export const ganttMessages: Record<Language, Messages> = {
     chooseTarget: "Drop on the bar of the task that should follow.",
     link: (from, to) => `Start “${to}” after “${from}” finishes`,
     escape: "Esc to cancel",
+    weeklyOff: "Weekly day off",
+    holiday: "Holiday",
     reason: {
       holiday: "Adjusted to a working day.",
       minimum: "A task lasts at least one workday.",

@@ -4,7 +4,7 @@ const ja = {
   connectIntro: "GitHub Project を開き、タスクと日程を確認できます。",
   github: "GitHub",
   token: "アクセストークン (PAT)",
-  tokenPlaceholder: "GitHub のトークンを貼り付け",
+  tokenPlaceholder: "GitHub のトークンをペースト",
   remember: "タブを閉じても接続情報を保存する",
   session:
     "保存すると、次回はトークンや組織名の入力と Project の選択を省けます。チェックしない場合、接続情報はタブを閉じると消えます。",
@@ -22,11 +22,10 @@ const ja = {
   connecting: "接続中…",
   useSaved: "保存済みの接続で再開",
   resumeHint:
-    "保存済みのトークンで接続します。前回の Project が開ける場合は、そのまま計画に進みます。",
+    "保存済みのトークンで接続します。前回の Project が開ける場合は、そのままプランに進みます。",
   connectionMenu: "接続",
   clear: "GitHub との接続を終了",
-  clearHint:
-    "GitPlan がこのタブとブラウザに保存したトークンと再開情報を消し、接続画面に戻ります。GitHub 側では同じトークンを使い続けられます。",
+  clearHint: "このブラウザに保存したトークンを消します",
   cleared:
     "GitHub との接続を終了し、GitPlan のトークンと再開情報を削除しました。",
   storage:
@@ -37,10 +36,8 @@ const ja = {
   personal: "個人の Project",
   open: "Project を開く",
   opening: "Project を読み込み中…",
-  cachedPlan: "前回の計画を表示しています。最新の計画を読み込んでいます。",
+  cachedPlan: "前回のプランを表示しています。最新のプランを読み込んでいます。",
   back: "Project 一覧",
-  commandPalette: "コマンドパレット",
-  closePalette: "閉じる",
   calendar: "ガントチャート",
   view: "表示単位",
   day: "日",
@@ -52,7 +49,7 @@ const ja = {
   finish: "終了予定日",
   emptyPlan: "この Project に表示できる issue はありません。",
   taskCount: (count: number) => `${count.toLocaleString("ja")} 件のタスク`,
-  setup: "計画を初期設定",
+  setup: "プランを初期設定",
   setupIntro: "設定を共有するリポジトリを指定してください。",
   setupRepository: "設定用リポジトリ（owner/repo）",
   setupPermissions:
@@ -61,7 +58,7 @@ const ja = {
   setupSave: "了承して GitHub に保存",
   setupRetry: "保存を再試行",
   setupSaving: "GitHub に保存中…",
-  setupBack: "計画に戻る",
+  setupBack: "プランに戻る",
   setupEdit: "設定を変更",
   setupNewFields: "追加するフィールド",
   setupCreateDate: (name: string) => `${name} を作成`,
@@ -69,13 +66,10 @@ const ja = {
   setupExistingFile: "使う設定ファイル",
   setupUpdateFile: "更新する設定ファイル",
   setupReadme: "Project README への追記",
-  setupShared: (repository: string) => `共有設定 · ${repository}`,
-  setupSharedScope:
-    "この Project を GitPlan で開くと、全員に同じ設定が適用されます。計画全体の計算の方向と基準日、稼働カレンダー、予定日に使うフィールド、タスクを作るリポジトリが含まれます。表示列と反映方式は含まれず、利用者ごとに保存されます。",
-  setupSharedFile: "GitHub で設定ファイルを開く",
-  setupSuccess: "計画の初期設定を保存しました。",
+
+  setupSuccess: "プランの初期設定を保存しました。",
   draftHelp:
-    "Project に下書きがあります。GitHub の項目メニューで「Convert to issue」を選び、リポジトリを指定すると計画に表示できます。",
+    "Project に下書きがあります。GitHub の項目メニューで「Convert to issue」を選び、リポジトリを指定するとプランに表示できます。",
   draftGuide: "下書きを issue に変換する手順",
   projectOnGitHub: "GitHub で Project を開く",
   errorStep: {
@@ -143,8 +137,7 @@ const en: typeof ja = {
     "Connect with the saved token and go straight to your last project if it’s still available.",
   connectionMenu: "Connection",
   clear: "Disconnect from GitHub",
-  clearHint:
-    "GitPlan clears the token and connection details it saved in this tab and browser, then returns to the connection screen. The token still works on GitHub.",
+  clearHint: "Removes the token saved in this browser",
   cleared:
     "Disconnected from GitHub and removed the token and connection details saved by GitPlan.",
   storage:
@@ -157,8 +150,6 @@ const en: typeof ja = {
   opening: "Loading project…",
   cachedPlan: "Showing the previous plan while loading the latest version.",
   back: "Projects",
-  commandPalette: "Command palette",
-  closePalette: "Close",
   calendar: "Gantt chart",
   view: "Time scale",
   day: "Day",
@@ -188,10 +179,7 @@ const en: typeof ja = {
   setupExistingFile: "Settings file to use",
   setupUpdateFile: "Settings file to update",
   setupReadme: "Line to add to the project README",
-  setupShared: (repository: string) => `Shared settings · ${repository}`,
-  setupSharedScope:
-    "These settings apply to everyone who opens this project in GitPlan. They cover the plan’s scheduling direction and start or finish date, the work calendar, the fields used for planned dates, and the repository for new tasks. Table columns and how changes are applied are saved separately for each person.",
-  setupSharedFile: "Open the settings file on GitHub",
+
   setupSuccess: "Plan setup was saved.",
   draftHelp:
     "This project has draft items. On GitHub, choose Convert to issue from the item menu and select a repository to include the item in the plan.",

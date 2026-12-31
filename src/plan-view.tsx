@@ -10,20 +10,44 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
+  type ReactNode,
   type RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from "react";
+import {
+  type DateField,
+  dateBlock,
+  dateEdit,
+  progressEdit,
+} from "./cell-edits";
+import { CellInput } from "./cell-input";
 import { ColumnSettings } from "./column-settings";
-import { CommandPalette } from "./command-palette";
 import { type Language, messages } from "./messages";
 import { PlanExport } from "./plan-export";
-import { isoDate } from "./dates";
-import { settingsLocation } from "./github";
+import {
+  dateOf,
+  dateParts,
+  type DateStyle,
+  formatDate,
+  isoDate,
+  weekdayOf,
+} from "./dates";
+import {
+  columnTracks,
+  contentWidth,
+  savedTaskWidth,
+  standardTaskWidth,
+  textWidth,
+} from "./columns";
+import { useColumnResize } from "./use-column-resize";
+import { HelpButton, type HelpTopic } from "./help-button";
+import { HelpDialog, helpMessages } from "./help";
 import {
   orderTasks,
   hasScheduleFields,
@@ -40,28 +64,38 @@ import {
   taskMode,
 } from "./schedule";
 import { dependencyPatch } from "./schedule-fields";
-import { DependencyEditor } from "./dependency-editor";
 import {
+  DependencyEditor,
+  describeDependency,
+  dependencyMessages,
+} from "./dependency-editor";
+import {
+  type Bar,
   type DragBlock,
   dragBlock,
   type DragKind,
+  type DragReason,
   linkBlock,
   linkPatch,
   movedBars,
   previewDrag,
 } from "./gantt-drag";
 import { ganttMessages, GanttTip } from "./gantt-tip";
+import { Icon, type IconName } from "./icon";
+import { Notice } from "./notice";
+import { below, IconButton, MenuButton, type Point, Popup } from "./popup";
+import { formatDependencies } from "./predecessors";
+import type { RowDrop } from "./row-drag";
+import { useRowDrag } from "./use-row-drag";
 import {
   CalendarEditor,
-  parsePredecessors,
-  PredecessorInput,
   scheduleMessages,
   TaskScheduleEditor,
 } from "./schedule-view";
 import { ScheduleIssues, TaskDetails, trackingMessages } from "./tracking-view";
 import { useWbs } from "./use-wbs";
 import {
-  RemoveDialog,
+  ConfirmDialog,
   shortcuts,
   TableHelp,
   type TaskCommand,
@@ -70,12 +104,27 @@ import {
 } from "./task-table";
 import { copyTasks, editTasks, families } from "./wbs";
 import { ApplyDialog } from "./apply-dialog";
-import { WbsPanel } from "./wbs-panel";
+import { applyProblem, Conflicts, problemText } from "./wbs-panel";
 import { wbsMessages } from "./wbs-messages";
-import { dayWidths, localToday, type Scale, ticks, timeline } from "./timeline";
+import { rowState } from "./row-state";
+import {
+  dayWidths,
+  localToday,
+  offDays,
+  type Scale,
+  ticks,
+  timeline,
+} from "./timeline";
 
-const rowHeight = 38;
-const headerHeight = 54;
+const rowHeight = 30;
+const headerHeight = 40;
+const stateIcons = {
+  cancelled: "close",
+  completed: "done",
+  late: "waiting",
+  problem: "warning",
+} as const;
+const levelIndent = 13;
 // Shown in the table while a new task is being named. It is not part of the plan.
 const newRowId = "new-task-row";
 const column = createColumnHelper<TaskRow>();
@@ -114,6 +163,9 @@ type GanttDrag = {
 
 const tipAt = ({ at }: GanttDrag) => ({ x: at.clientX, y: at.clientY });
 
+/** The panel on the right shows one of these at a time. */
+type Panel = "task" | "settings" | "conflicts";
+
 type Props = {
   plan: Plan;
   store: PlanStore;
@@ -122,8 +174,13 @@ type Props = {
   setupSaved: boolean;
   cached: boolean;
   onSetup: () => void;
-  paletteOpen: boolean;
-  onClosePalette: () => void;
+  onSetupSeen: () => void;
+  onBack: () => void;
+  /** An error from outside the plan, such as a failed reload. */
+  problem?: ReactNode;
+  onDismissProblem: () => void;
+  /** Settings of the whole app, shown at the end of the last menu. */
+  appSettings: ReactNode;
 };
 
 export function PlanView({
@@ -134,21 +191,36 @@ export function PlanView({
   setupSaved,
   cached,
   onSetup,
-  paletteOpen,
-  onClosePalette,
+  onSetupSeen,
+  onBack,
+  problem,
+  onDismissProblem,
+  appSettings,
 }: Props) {
   const text = messages[language];
   const editText = wbsMessages[language];
   const scheduleText = scheduleMessages[language];
   const tracking = trackingMessages[language];
   const ganttText = ganttMessages[language];
+  const dependencyLabels = dependencyMessages[language];
   const wbs = useWbs(opened, store);
   const plan = wbs.plan;
-  const [columnsOpen, setColumnsOpen] = useState(false);
+  const [tool, setTool] = useState<{ kind: "columns" | "keys"; at: Point }>();
+  const [help, setHelp] = useState<{ topic?: HelpTopic }>();
+  const openHelp = (topic?: HelpTopic) => setHelp({ topic });
   const [exportKind, setExportKind] = useState<"print" | "svg">();
-  const [calendarOpen, setCalendarOpen] = useState(false);
-  const calendarWasOpen = useRef(false);
-  const calendarButton = useRef<HTMLButtonElement>(null);
+  const [panel, setPanel] = useState<Panel>();
+  const calendarOpen = panel === "settings";
+  const settingsDirty = useRef(false);
+  const changeSettingsDirty = useCallback((dirty: boolean) => {
+    settingsDirty.current = dirty;
+  }, []);
+  const [leavingSettings, setLeavingSettings] = useState<{
+    next?: Panel;
+    focus: boolean;
+  }>();
+  const planButton = useRef<HTMLButtonElement>(null);
+  const applyButton = useRef<HTMLButtonElement>(null);
   const [calendarPreview, setCalendarPreview] =
     useState<Pick<PlanSettings, "calendar" | "anchor">>();
   const [scheduleNotice, setScheduleNotice] = useState<{
@@ -179,11 +251,35 @@ export function PlanView({
   const [selection, setSelection] = useState<Set<string>>();
   const selectionAnchor = useRef<string | undefined>(undefined);
   const [clipboard, setClipboard] = useState<Task[]>([]);
-  const [bulkDuration, setBulkDuration] = useState(false);
-  const [detailId, setDetailId] = useState<string>();
-  const detailHeading = useRef<HTMLHeadingElement>(null);
-  const focusDetail = useRef<"open" | "saved" | undefined>(undefined);
-  const [editingPredecessors, setEditingPredecessors] = useState(false);
+  const [bulkDuration, setBulkDuration] = useState<Point>();
+  const panelHeading = useRef<HTMLHeadingElement>(null);
+  // Dialogs keep the focus until they close, so this waits for them.
+  const focusNext = useRef<RefObject<HTMLElement | null> | undefined>(
+    undefined,
+  );
+  const [selectedLink, setSelectedLink] = useState<{
+    from: string;
+    to: string;
+    at: Point;
+  }>();
+  const [predecessorsOf, setPredecessorsOf] = useState<{
+    id: string;
+    at: Point;
+    /** The focus returns to the cell that a key opened. */
+    byKey?: boolean;
+  }>();
+  // Closed messages stay hidden until the same place reports something else.
+  const [dismissed, setDismissed] = useState<Record<string, unknown>>({});
+  const dismiss = (key: string, value: unknown) =>
+    setDismissed((known) => ({ ...known, [key]: value }));
+  const [cellEdit, setCellEdit] = useState<{
+    id: string;
+    field: DateField | "progress";
+    initial: string;
+  }>();
+  const cellText = useRef("");
+  // Kept apart from other notices, because selecting another row clears those.
+  const [unsaved, setUnsaved] = useState<string>();
   const [openEntry, setEntry] = useState<{ id?: string; after?: string }>();
   const entryText = useRef("");
   const [removing, setRemoving] = useState<{
@@ -193,16 +289,16 @@ export function PlanView({
   const [menu, setMenu] = useState<{ x: number; y: number }>();
   const [tabLeaves, setTabLeaves] = useState(false);
   const [tableNotice, setTableNotice] = useState<string>();
-  const focusTask = useRef<{ id: string; predecessor?: boolean } | undefined>(
-    undefined,
-  );
+  const focusTask = useRef<
+    { id: string; predecessor?: boolean; cell?: boolean } | undefined
+  >(undefined);
+  const [, renderForFocus] = useReducer((count: number) => count + 1, 0);
   const rowFocused = useRef(false);
   const restoringFocus = useRef(false);
   const lastSelectedIndex = useRef(0);
   const beforeTable = useRef<HTMLSpanElement>(null);
   const afterTable = useRef<HTMLSpanElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
-  const dragged = useRef<string | undefined>(undefined);
   const repository = plan.settings?.config.defaultRepository;
   const config = calendarPreview ?? plan.settings?.config;
   const cannotReview =
@@ -244,70 +340,87 @@ export function PlanView({
   const adding = Boolean(entry && !entry.id);
   const addAfter = findTask(entry?.after)?.id;
   const scheduleEditable = hasScheduleFields(plan.scheduleFields);
-  const detailTask = findTask(detailId);
+  const detailTask =
+    panel === "task" && selectedCount === 1 ? singleTask : undefined;
 
-  const sharedFile = settingsLocation(plan);
+  function showPanel(next?: Panel, focus = false) {
+    focusNext.current = next
+      ? focus
+        ? panelHeading
+        : undefined
+      : panel === "settings"
+        ? planButton
+        : panel === "conflicts"
+          ? applyButton
+          : undefined;
+    if (panel === "settings" && next !== "settings") {
+      settingsDirty.current = false;
+      setCalendarPreview(undefined);
+    }
+    if (panel === "task" && !next && wbs.editable && activeTask)
+      focusTask.current = { id: activeTask.id };
+    if (focusNext.current) focusTask.current = undefined;
+    setPanel(next);
+  }
 
-  useLayoutEffect(() => {
-    // Saving or canceling removes the button that had focus.
-    if (
-      calendarWasOpen.current &&
-      !calendarOpen &&
-      (!document.activeElement || document.activeElement === document.body)
-    )
-      calendarButton.current?.focus();
-    calendarWasOpen.current = calendarOpen;
-  }, [calendarOpen]);
-
-  function closeCalendar() {
-    setCalendarOpen(false);
-    setCalendarPreview(undefined);
+  /** Asks first when unsaved plan settings would be lost. */
+  function requestPanel(next?: Panel, focus = false) {
+    if (panel === "settings" && next !== "settings" && settingsDirty.current)
+      setLeavingSettings({ next, focus });
+    else showPanel(next, focus);
   }
 
   function openDetail(id?: string) {
     if (!id) return;
-    setDetailId(id);
-    focusTask.current = undefined;
-    focusDetail.current = "open";
+    if (selectedCount !== 1 || onlyId !== id) selectTask(id);
+    requestPanel("task", true);
+  }
+
+  // Conflicts stop every edit, so show them as soon as they appear.
+  const conflictCount = wbs.draft.conflicts.length;
+  const [knownConflicts, setKnownConflicts] = useState(0);
+  if (knownConflicts !== conflictCount) {
+    setKnownConflicts(conflictCount);
+    if (!knownConflicts && panel !== "settings") setPanel("conflicts");
+    if (!conflictCount && panel === "conflicts") setPanel(undefined);
   }
 
   useLayoutEffect(() => {
-    if (!focusDetail.current || !detailHeading.current) return;
-    if (menu || removing || paletteOpen) return;
-    // Saving replaces the form, so the button that had focus is gone.
-    if (
-      focusDetail.current === "open" ||
-      !document.activeElement ||
-      document.activeElement === document.body
-    )
-      detailHeading.current.focus({
-        preventScroll: focusDetail.current === "saved",
-      });
-    focusDetail.current = undefined;
+    if (menu || removing || leavingSettings) return;
+    const target = focusNext.current?.current;
+    if (!target) return;
+    target.focus({ preventScroll: true });
+    focusNext.current = undefined;
   });
 
   useLayoutEffect(() => {
     const target = focusTask.current;
-    if (!target || entry || menu || removing || paletteOpen) return;
+    if (!target || entry || menu || removing) return;
     const index = tasks.findIndex(({ task }) => task.id === target.id);
     if (index < 0) {
       focusTask.current = undefined;
       return;
     }
     virtualizer.scrollToIndex(index);
-    const button = [
+    const name = [
       ...(tablePane.current?.querySelectorAll<HTMLElement>("[data-wbs-task]") ??
         []),
     ].find((element) => element.dataset.wbsTask === target.id);
     // An off-screen row renders after the scroll above, then this runs again.
-    if (!button) return;
-    const input = target.predecessor
-      ? button.closest("tr")?.querySelector<HTMLElement>(".predecessor-input")
-      : undefined;
+    if (!name) return;
+    const predecessorCell = name
+      .closest("tr")
+      ?.querySelector<HTMLElement>(".predecessor-cell");
+    const button = (target.cell && predecessorCell) || name;
     restoringFocus.current = true;
-    (input ?? button).focus({ preventScroll: true });
+    button.focus({ preventScroll: true });
     restoringFocus.current = false;
     focusTask.current = undefined;
+    if (target.predecessor)
+      setPredecessorsOf({
+        id: target.id,
+        at: below(predecessorCell ?? name),
+      });
   });
 
   function refuse(reason: string) {
@@ -324,10 +437,6 @@ export function PlanView({
     if (task) selectTask(task.id);
     entryText.current = adding ? "" : (task?.title ?? "");
     setEntry(adding ? { after: task?.id } : { id: task?.id });
-    const index = adding
-      ? tasks.findIndex(({ task: row }) => row.id === task?.id)
-      : -1;
-    if (adding) virtualizer.scrollToIndex(index < 0 ? tasks.length : index + 1);
   }
 
   function saveName(by: "enter" | "blur") {
@@ -457,6 +566,13 @@ export function PlanView({
       }
       return;
     }
+    // Input methods for Japanese report the letter only by its position.
+    const letter =
+      command || shiftKey || altKey
+        ? undefined
+        : /^[a-z]$/i.test(key)
+          ? key.toLowerCase()
+          : /^Key([A-Z])$/.exec(event.code)?.[1].toLowerCase();
     const single = () => {
       if (selectedCount > 1 && selectedIds.has(task.id))
         return refuse(editText.selectOne);
@@ -469,12 +585,28 @@ export function PlanView({
     } else if (direction) {
       event.preventDefault();
       if (single()) moveTask(task, direction < 0 ? "up" : "down");
-    } else if ((key === "Enter" && command) || key === "F2") {
+    } else if (letter === "r" || key === "F2") {
       event.preventDefault();
       if (single()) beginName(task);
-    } else if (key === "Enter" && !shiftKey && !altKey && repository) {
+    } else if (letter === "c") {
+      event.preventDefault();
+      copySelection();
+    } else if (letter === "v") {
+      event.preventDefault();
+      pasteSelection();
+    } else if (
+      key === "Enter" &&
+      !command &&
+      !shiftKey &&
+      !altKey &&
+      repository
+    ) {
       event.preventDefault();
       beginName(task, true);
+    } else if (key === " " && !command && !shiftKey && !altKey) {
+      event.preventDefault();
+      // The focus stays on the row, so the arrow keys show the next task.
+      if (single()) requestPanel(panel === "task" ? undefined : "task");
     } else if ((key === "Delete" || key === "Backspace") && !command) {
       event.preventDefault();
       requestRemoval(
@@ -490,12 +622,13 @@ export function PlanView({
     setSelected(id);
     setSelection(undefined);
     setTableNotice(undefined);
-    setBulkDuration(false);
     selectionAnchor.current = id;
   }
 
   function clickTask(event: MouseEvent, id: string) {
     focusTask.current = { id };
+    // Clicking the selected row changes nothing else, but must focus it.
+    renderForFocus();
     if (event.shiftKey) {
       extendSelection(id, id);
       return;
@@ -509,6 +642,77 @@ export function PlanView({
     setSelected(id);
     setSelection(next);
     selectionAnchor.current = id;
+  }
+
+  /** Clicking a cell edits it, but keeps the usual keys for selecting rows. */
+  function clickCell(event: MouseEvent, id: string, open: () => void) {
+    if (event.shiftKey || event.metaKey || event.ctrlKey) {
+      clickTask(event, id);
+      return;
+    }
+    selectTask(id);
+    open();
+  }
+
+  function saveCell(
+    task: Task,
+    field: DateField | "progress",
+    value: string,
+  ): string | undefined {
+    if (value === cellEdit?.initial) return undefined;
+    if (disabled || !config) return editText.blocked;
+    const schedulePatch = (patch: Partial<Task>) =>
+      wbs.edit({ kind: "schedule", id: task.id, patch })
+        ? undefined
+        : editText.blocked;
+    if (field === "progress") {
+      const start = schedule?.dates.get(task.id)?.start ?? task.start;
+      const patch = progressEdit(task, start, value);
+      return patch ? schedulePatch(patch) : tracking.invalidProgress;
+    }
+    const result = dateEdit({
+      tasks: plan.tasks,
+      config,
+      bars: geometry.bars,
+      id: task.id,
+      field,
+      date: value,
+    });
+    if ("problem" in result)
+      return result.problem === "range"
+        ? scheduleText.invalidRange
+        : scheduleText.invalidDate;
+    const refused = schedulePatch(result.patch);
+    if (!refused) noticeSchedule(task.id, result);
+    return refused;
+  }
+
+  function closeCell(
+    { id, field }: { id: string; field: DateField | "progress" },
+    label: string,
+    by: "key" | "blur",
+    refused: boolean,
+  ) {
+    setCellEdit((current) =>
+      current?.id === id && current.field === field ? undefined : current,
+    );
+    if (by === "key") focusTask.current = { id };
+    if (refused) setUnsaved(label);
+  }
+
+  /** Tells what a new date did beyond what was asked. */
+  function noticeSchedule(
+    id: string,
+    { patch, reasons }: { patch: Partial<Task>; reasons: DragReason[] },
+  ) {
+    const { startNoEarlierThan } = patch;
+    const text = [
+      ...(startNoEarlierThan
+        ? [scheduleText.lowerBound(startNoEarlierThan)]
+        : []),
+      ...reasons.map((reason) => ganttText.reason[reason]),
+    ].join(" ");
+    setScheduleNotice(text ? { id, text } : undefined);
   }
 
   function openMenu(from: Element, id?: string) {
@@ -535,6 +739,27 @@ export function PlanView({
       ),
     );
   }
+
+  useEffect(() => {
+    // The copy event reaches only the document when no text is selected.
+    const copyNames = (event: ClipboardEvent) => {
+      const focused = document.activeElement;
+      if (
+        !focused?.closest(".task-row") ||
+        focused.matches("input") ||
+        getSelection()?.toString()
+      )
+        return;
+      const names = planRows
+        .filter(({ task }) => selectedIds.has(task.id))
+        .map(({ task }) => task.title);
+      if (!names.length) return;
+      event.preventDefault();
+      event.clipboardData?.setData("text/plain", names.join("\n"));
+    };
+    document.addEventListener("copy", copyNames);
+    return () => document.removeEventListener("copy", copyNames);
+  });
 
   function copySelection() {
     setClipboard(
@@ -564,7 +789,9 @@ export function PlanView({
     }
   }
 
-  const [scale, setScale] = useState<Scale>("week");
+  // Kept here as well, because nothing is saved while changes are applied.
+  const [chosenScale, setChosenScale] = useState<Scale>();
+  const scale = chosenScale ?? wbs.draft.scale ?? "day";
   const [left, setLeft] = useState(0);
   const [width, setWidth] = useState(800);
   const scroll = useRef<HTMLElement>(null);
@@ -625,10 +852,6 @@ export function PlanView({
     if (rowFocused.current && next) focusTask.current = { id: next };
   }, [planRows, selected, activeTask]);
 
-  const taskIdsByWbs = useMemo(
-    () => new Map(planRows.map(({ wbs, task }) => [wbs, task.id])),
-    [planRows],
-  );
   const wbsByTaskId = useMemo(
     () => new Map(tasks.map(({ wbs, task }) => [task.id, wbs])),
     [tasks],
@@ -680,6 +903,24 @@ export function PlanView({
     });
   }
 
+  /** Where an arrow meets a bar, or the diamond in the middle of a day. */
+  const barEdge = (id: string, bar: Bar, side: 1 | -1) =>
+    schedule?.dates.get(id)?.milestone
+      ? x(bar.finish + 0.5) + side * 9
+      : x(side < 0 ? bar.start : bar.finish + 1);
+
+  const dependenciesIn = (task: Task) =>
+    taskDependencies(task).filter(({ from }) => plan.tasks.has(from));
+
+  function removeDependency(from: string, to: Task) {
+    setSelectedLink(undefined);
+    focusTask.current = { id: to.id };
+    updateDependencies(
+      to,
+      dependenciesIn(to).filter((dependency) => dependency.from !== from),
+    );
+  }
+
   const chartPoint = (event: PointerEvent<SVGSVGElement>): ChartPoint => {
     const bounds = event.currentTarget.getBoundingClientRect();
     return {
@@ -690,6 +931,77 @@ export function PlanView({
       clientY: event.clientY,
     };
   };
+
+  const tableBody = useRef<HTMLTableSectionElement>(null);
+  const draggingSeveral = (id: string) =>
+    selectedCount > 1 && selectedIds.has(id);
+  const rowDrag = useRowDrag({
+    rows: planRows,
+    rowHeight,
+    headerHeight,
+    scroll,
+    body: tableBody,
+    enabled: wbs.editable && !disabled,
+    onDrop: finishRowDrag,
+    onCancel: (id) => {
+      focusTask.current = { id };
+    },
+  });
+  const rowMove = rowDrag.drop?.kind === "move" ? rowDrag.drop : undefined;
+  const movedId = rowDrag.drag?.id;
+  const moveTarget = rowMove?.target;
+  const moveWhere = rowMove?.where;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: The check uses the current draft and is too slow to repeat on every pointer move.
+  const moveCycle = useMemo(
+    () =>
+      movedId && moveTarget && moveWhere
+        ? wbs.cycleAfter({
+            kind: "move",
+            id: movedId,
+            target: moveTarget,
+            where: moveWhere,
+          })
+        : undefined,
+    [movedId, moveTarget, moveWhere, wbs.draft.tasks],
+  );
+
+  function finishRowDrag(id: string, drop: RowDrop) {
+    focusTask.current = { id };
+    if (draggingSeveral(id)) {
+      refuse(editText.selectOne);
+      return;
+    }
+    selectTask(id);
+    if (drop.kind === "inside") refuse(editText.dropInside);
+    if (drop.kind === "move")
+      wbs.edit({ kind: "move", id, target: drop.target, where: drop.where });
+  }
+
+  function rowTip() {
+    const { drag, drop } = rowDrag;
+    const task = plan.tasks.get(drag?.id ?? "");
+    if (!drag || !drop || !task) return null;
+    const refused = draggingSeveral(task.id)
+      ? editText.selectOne
+      : drop.kind === "inside"
+        ? editText.dropInside
+        : moveCycle
+          ? scheduleText.cycle(cyclePath(moveCycle))
+          : undefined;
+    return (
+      <GanttTip at={drag} title={task.title} blocked={Boolean(refused)}>
+        {refused && <p>{refused}</p>}
+        {!refused && drop.kind === "move" && (
+          <p>
+            {drop.parent
+              ? editText.dropUnder(plan.tasks.get(drop.parent)?.title ?? "")
+              : editText.dropRoot}
+          </p>
+        )}
+        <p className="secondary">{ganttText.escape}</p>
+      </GanttTip>
+    );
+  }
 
   function barAt(point: ChartPoint) {
     const id = tasks[point.row]?.task.id;
@@ -735,25 +1047,18 @@ export function PlanView({
       )
         return;
       updateDependencies(to, [
-        ...taskDependencies(to).filter(({ from }) => plan.tasks.has(from)),
+        ...dependenciesIn(to),
         { from: task.id, type: "FS", lag: 0 },
       ]);
       return;
     }
     const result = dragResult(drag.id, drag.gesture, dragDays(drag));
     if (!result) return;
-    const { startNoEarlierThan } = result.patch;
     if (
       wbs.edit({ kind: "schedule", id: task.id, patch: result.patch }) &&
-      startNoEarlierThan
+      result.patch.startNoEarlierThan
     )
-      setScheduleNotice({
-        id: task.id,
-        text: [
-          scheduleText.lowerBound(startNoEarlierThan),
-          ...result.reasons.map((reason) => ganttText.reason[reason]),
-        ].join(" "),
-      });
+      noticeSchedule(task.id, result);
   }
 
   // Keep the last calculation while the pointer stays on the same day or bar.
@@ -864,6 +1169,96 @@ export function PlanView({
     );
   }
 
+  const problemIds = useMemo(
+    () => new Set(schedule?.problems.map(({ id }) => id)),
+    [schedule],
+  );
+  const stateOf = (task: Task) =>
+    task.id === newRowId
+      ? undefined
+      : rowState(task, {
+          progress: schedule?.progress.get(task.id) ?? 0,
+          problem: problemIds.has(task.id),
+          today: isoDate(today) ?? "",
+        });
+
+  /** A value that turns into an input where it is shown. */
+  function cell(
+    row: { index: number; original: TaskRow },
+    field: DateField | "progress",
+    header: string,
+    value: string,
+    text: string,
+  ) {
+    const { id } = row.original.task;
+    const dated = field !== "progress" && value;
+    const parts = dateParts(value, dateStyle, language);
+    const shown = dated ? (
+      <span
+        className="cell-date"
+        // The short style leaves out the year.
+        title={dateStyle === "short" ? value : undefined}
+      >
+        {parts.date}
+        {parts.weekday && <span className="weekday">{parts.weekday}</span>}
+      </span>
+    ) : (
+      text
+    );
+    // The row shows calculated dates, so edits start from the plan's task.
+    const task = plan.tasks.get(id);
+    const editable =
+      field === "progress" ? plan.scheduleFields?.progress : scheduleEditable;
+    if (!wbs.editable || !config || !editable || !task) return shown;
+    const summary = parentIds.has(id);
+    const name = `${task.title} · ${header}`;
+    if (cellEdit?.field === field && findTask(cellEdit.id)?.id === id)
+      return (
+        <CellInput
+          text={cellText}
+          type={field === "progress" ? "number" : "date"}
+          name={`cell-${field}`}
+          label={name}
+          invalid={
+            field === "progress"
+              ? tracking.invalidProgress
+              : scheduleText.invalidDate
+          }
+          onSave={(text) => saveCell(task, field, text)}
+          onClose={(by, refused) => closeCell(cellEdit, name, by, refused)}
+        />
+      );
+    const blockReason = () => {
+      if (field === "progress") {
+        if (summary) return editText.progressBlock.summary;
+        return task.status ? editText.progressBlock.closed : undefined;
+      }
+      const placed = geometry.bars.has(id);
+      const block = dateBlock(task, field, { summary, placed });
+      return block && editText.dateBlock[block];
+    };
+    const reason = blockReason();
+    if (reason) return <span title={reason}>{shown}</span>;
+    return (
+      <button
+        type="button"
+        className="cell-edit"
+        data-field={field}
+        tabIndex={row.index === tabStop ? 0 : -1}
+        aria-label={`${name} ${dated ? value : text}`}
+        disabled={disabled}
+        onClick={(event) =>
+          clickCell(event, id, () => {
+            cellText.current = value;
+            setCellEdit({ id, field, initial: value });
+          })
+        }
+      >
+        {shown}
+      </button>
+    );
+  }
+
   const columns = [
     column.accessor("wbs", {
       header: "WBS",
@@ -879,9 +1274,21 @@ export function PlanView({
       cell: ({ getValue, row }) => {
         const task = getValue();
         const indentation = {
-          paddingInlineStart: Math.min(row.original.depth, 8) * 13,
+          paddingInlineStart: Math.min(row.original.depth, 8) * levelIndent,
         };
         const isNew = task.id === newRowId;
+        const state = stateOf(task);
+        // The percentage already tells that a task is in progress.
+        const badge = state && state !== "active" && (
+          <span
+            className="state-badge"
+            role="img"
+            aria-label={editText.rowState[state]}
+            title={editText.rowState[state]}
+          >
+            <Icon name={stateIcons[state]} />
+          </span>
+        );
         if (entry && (isNew || task.id === findTask(entry.id)?.id))
           return (
             <TaskNameInput
@@ -904,31 +1311,9 @@ export function PlanView({
               ◆
             </span>
           ) : null;
-        const details = (
-          <button
-            type="button"
-            className="task-details-button"
-            aria-label={`${tracking.details} · ${task.title}`}
-            title={tracking.details}
-            onClick={() => openDetail(task.id)}
-          >
-            …
-          </button>
-        );
         if (wbs.editable) {
           return (
             <>
-              <button
-                type="button"
-                className="task-details-button"
-                aria-label={`${editText.rowActions} · ${task.title}`}
-                aria-haspopup="menu"
-                title={editText.rowActions}
-                tabIndex={row.index === tabStop ? 0 : -1}
-                onClick={(event) => openMenu(event.currentTarget, task.id)}
-              >
-                …
-              </button>
               {fixed}
               <button
                 className="task-edit"
@@ -937,8 +1322,9 @@ export function PlanView({
                 aria-pressed={selectedIds.has(task.id)}
                 aria-describedby="table-hint"
                 tabIndex={row.index === tabStop ? 0 : -1}
-                draggable={!disabled}
-                style={indentation}
+                style={{
+                  paddingInlineStart: indentation.paddingInlineStart + 4,
+                }}
                 onFocus={(event) => {
                   rowFocused.current = true;
                   // Pressing the mouse focuses first; the click then selects.
@@ -956,20 +1342,10 @@ export function PlanView({
                 onClick={(event) => clickTask(event, task.id)}
                 onDoubleClick={() => beginName(task)}
                 onKeyDown={(event) => taskShortcut(event, task)}
-                onDragStart={(event) => {
-                  dragged.current = task.id;
-                  event.dataTransfer.effectAllowed = "move";
-                  event.dataTransfer.setData("text/plain", task.id);
-                }}
-                onDragEnd={() => {
-                  dragged.current = undefined;
-                }}
               >
                 <span>{task.title}</span>
                 {!task.number && <small>{editText.draft}</small>}
-                {task.status === "cancelled" && (
-                  <small>{tracking.cancelled}</small>
-                )}
+                {badge}
               </button>
             </>
           );
@@ -983,7 +1359,6 @@ export function PlanView({
         const label = `${task.repository}#${task.number}`;
         return (
           <>
-            {details}
             {fixed}
             <a
               className="task-link"
@@ -994,9 +1369,8 @@ export function PlanView({
               style={indentation}
             >
               <span>{task.title}</span>
-              <small>
-                {task.status === "cancelled" ? tracking.cancelled : label}
-              </small>
+              {badge}
+              <small>{label}</small>
             </a>
           </>
         );
@@ -1005,7 +1379,10 @@ export function PlanView({
     column.accessor((row) => row.task.start, {
       id: "start",
       header: text.start,
-      cell: ({ getValue }) => getValue() ?? "—",
+      cell: ({ getValue, row }) => {
+        const value = getValue();
+        return cell(row, "start", text.start, value ?? "", value ?? "—");
+      },
     }),
     column.accessor(
       (row) =>
@@ -1028,7 +1405,13 @@ export function PlanView({
             );
           return (
             <>
-              {getValue() ?? "—"}
+              {cell(
+                row,
+                "finish",
+                text.finish,
+                getValue() ?? "",
+                getValue() ?? "—",
+              )}
               {warning && (
                 <span
                   className="schedule-warning"
@@ -1071,11 +1454,14 @@ export function PlanView({
             id: "progress",
             header: "%",
             cell: ({ row }) => {
-              const value = schedule?.progress.get(row.original.task.id);
-              return value === undefined ? (
-                "—"
-              ) : (
-                <span title={tracking.progress}>{value}%</span>
+              const { id } = row.original.task;
+              const value = schedule?.progress.get(id);
+              return cell(
+                row,
+                "progress",
+                tracking.progress,
+                String(plan.tasks.get(id)?.progress ?? 0),
+                value === undefined ? "—" : `${value}%`,
               );
             },
           }),
@@ -1084,16 +1470,23 @@ export function PlanView({
             header: scheduleText.predecessor,
             cell: ({ row }) => {
               const task = row.original.task;
-              const value = taskDependencies(task)
-                .flatMap(({ from, type, lag }) => {
-                  const wbs = wbsByTaskId.get(from);
-                  return wbs
+              const dependencies = taskDependencies(task);
+              const value = formatDependencies(dependencies, wbsByTaskId);
+              const words = dependencies
+                .flatMap((dependency) => {
+                  const wbs = wbsByTaskId.get(dependency.from);
+                  const title = plan.tasks.get(dependency.from)?.title;
+                  return wbs && title
                     ? [
-                        `${wbs}${type}${lag > 0 ? "+" : ""}${lag ? `${lag}d` : ""}`,
+                        describeDependency(
+                          dependency,
+                          `${wbs} ${title}`,
+                          language,
+                        ),
                       ]
                     : [];
                 })
-                .join(", ");
+                .join("\n");
               if (task.dependencyText && !task.dependencyDetails)
                 return (
                   <span
@@ -1110,25 +1503,29 @@ export function PlanView({
                 !plan.scheduleFields?.dependencyText ||
                 task.id === newRowId
               )
-                return <span title={value}>{value || "—"}</span>;
+                return <span title={words}>{value || "—"}</span>;
               return (
-                <PredecessorInput
-                  key={value}
-                  initial={value}
-                  label={`${task.title} · ${scheduleText.predecessor}`}
+                <button
+                  type="button"
+                  className="cell-edit predecessor-cell"
+                  tabIndex={row.index === tabStop ? 0 : -1}
+                  aria-haspopup="dialog"
+                  aria-label={[
+                    `${task.title} · ${scheduleText.predecessor}`,
+                    words,
+                  ].join(" ")}
+                  title={words || undefined}
                   disabled={disabled}
-                  onEdit={(input) => {
-                    const dependencies = parsePredecessors(input, taskIdsByWbs);
-                    if (!dependencies) {
-                      setDependencyError(scheduleText.invalidDependency);
-                      return false;
-                    }
-                    return updateDependencies(task, dependencies);
+                  onClick={(event) => {
+                    const at = below(event.currentTarget);
+                    const byKey = event.detail === 0;
+                    clickCell(event, task.id, () =>
+                      setPredecessorsOf({ id: task.id, at, byKey }),
+                    );
                   }}
-                  tabStop={row.index === tabStop}
-                  hint={scheduleText.dependencyHint}
-                  onActive={setEditingPredecessors}
-                />
+                >
+                  {value}
+                </button>
               );
             },
           }),
@@ -1136,6 +1533,7 @@ export function PlanView({
       : []),
   ];
   const customColumns = wbs.draft.columnLayout;
+  const dateStyle: DateStyle = customColumns?.dateStyle ?? "iso";
   const table = useReactTable({
     data: tasks,
     columns,
@@ -1149,15 +1547,87 @@ export function PlanView({
   });
   const tableColumns = table.getAllLeafColumns();
   const shownColumns = table.getVisibleLeafColumns();
-  const layoutStyle = customColumns
-    ? ({
-        "--active-columns": shownColumns
-          .map(({ id }) =>
-            id === "task" ? "minmax(74px, 2fr)" : "minmax(0, 1fr)",
-          )
-          .join(" "),
-      } as CSSProperties)
-    : undefined;
+  const textOf = useCallback(
+    (id: string, row: TaskRow) => {
+      const { task, wbs } = row;
+      switch (id) {
+        case "wbs":
+          return wbs;
+        case "task":
+          return task.title;
+        case "start":
+          return task.start ? formatDate(task.start, dateStyle, language) : "—";
+        case "finish": {
+          const finish =
+            task.status === "completed"
+              ? plan.tasks.get(task.id)?.finish
+              : task.finish;
+          return finish ? formatDate(finish, dateStyle, language) : "—";
+        }
+        case "slack":
+          return String(schedule?.slack.get(task.id) ?? "—");
+        case "progress": {
+          const value = schedule?.progress.get(task.id);
+          return value === undefined ? "—" : `${value}%`;
+        }
+        case "predecessor":
+          return formatDependencies(taskDependencies(task), wbsByTaskId) || "—";
+        default:
+          return "";
+      }
+    },
+    [plan, schedule, dateStyle, language, wbsByTaskId],
+  );
+  const contentWidths = useMemo(
+    () =>
+      new Map(
+        ["wbs", "start", "finish", "slack", "progress", "predecessor"].map(
+          (id) => [
+            id,
+            contentWidth(
+              tasks.map((row) =>
+                id === "finish" && schedule?.warnings.has(row.task.id)
+                  ? `${textOf(id, row)} ⚠`
+                  : textOf(id, row),
+              ),
+              textWidth,
+            ),
+          ],
+        ),
+      ),
+    [tasks, schedule, textOf],
+  );
+  const [standardWidth] = useState(() => standardTaskWidth(window.innerWidth));
+  function resizeTask(taskWidth?: number) {
+    if (!wbs.canSaveLayout) return;
+    wbs.setColumnLayout({
+      ...customColumns,
+      order: customColumns?.order ?? [],
+      hidden: customColumns?.hidden ?? [],
+      taskWidth,
+    });
+  }
+  const taskResize = useColumnResize(
+    savedTaskWidth(customColumns?.taskWidth, standardWidth),
+    resizeTask,
+  );
+  const shownWidths = shownColumns.map(({ id, columnDef }, index) => ({
+    id,
+    width:
+      id === "task"
+        ? taskResize.width
+        : Math.max(
+            contentWidths.get(id) ?? 0,
+            contentWidth([String(columnDef.header)], textWidth),
+          ) +
+          // The first column leaves room for the handle.
+          (index ? 0 : 6),
+  }));
+  const layoutStyle = {
+    "--wide-columns": columnTracks(shownWidths, false),
+    "--narrow-columns": columnTracks(shownWidths, true),
+    "--columns-width": `${shownWidths.reduce((sum, { width }) => sum + width, 0)}px`,
+  } as CSSProperties;
 
   const rows = table.getRowModel().rows;
   const virtualizer = useVirtualizer({
@@ -1168,6 +1638,11 @@ export function PlanView({
     scrollPaddingStart: headerHeight,
     overscan: 10,
   });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Later updates must not scroll back to the new row.
+  useLayoutEffect(() => {
+    const index = tasks.findIndex(({ task }) => task.id === newRowId);
+    if (index >= 0) virtualizer.scrollToIndex(index);
+  }, [adding, addAfter]);
   const visible = virtualizer.getVirtualItems();
   const firstRow = visible[0]?.index ?? 0;
   const tabStop = (
@@ -1212,7 +1687,8 @@ export function PlanView({
     if (next === scale) return;
     changeGanttDrag(undefined);
     anchor.current = geometry.first + left / dayWidth + 2;
-    setScale(next);
+    setChosenScale(next);
+    wbs.setScale(next);
   }
 
   const firstDay = Math.max(
@@ -1224,6 +1700,20 @@ export function PlanView({
     geometry.first + Math.ceil((left + width) / dayWidth) + 1,
   );
   const markers = ticks(firstDay, endDay, scale);
+  const daysOff = useMemo(
+    () => offDays(firstDay, endDay, config?.calendar),
+    [firstDay, endDay, config],
+  );
+  const dayOff = (day: number) =>
+    scale === "day"
+      ? daysOff.find((off) => day >= off.day && day < off.day + off.length)
+      : undefined;
+  const offClassAt = (day: number) => {
+    const off = dayOff(day);
+    return off ? offClass(off) : "";
+  };
+  const offClass = (off: { holiday: boolean }) =>
+    off.holiday ? "off-day holiday" : "off-day";
   const label = useMemo(
     () =>
       new Intl.DateTimeFormat(language, {
@@ -1234,47 +1724,10 @@ export function PlanView({
       }),
     [language, scale],
   );
-  function exportCell(id: string, row: TaskRow) {
-    const { task, wbs } = row;
-    switch (id) {
-      case "wbs":
-        return wbs;
-      case "task":
-        return task.title;
-      case "start":
-        return task.start ?? "—";
-      case "finish":
-        return (
-          (task.status === "completed"
-            ? plan.tasks.get(task.id)?.finish
-            : task.finish) ?? "—"
-        );
-      case "slack":
-        return String(schedule?.slack.get(task.id) ?? "—");
-      case "progress": {
-        const value = schedule?.progress.get(task.id);
-        return value === undefined ? "—" : `${value}%`;
-      }
-      case "predecessor":
-        return (
-          taskDependencies(task)
-            .flatMap(({ from, type, lag }) => {
-              const wbs = wbsByTaskId.get(from);
-              return wbs
-                ? [`${wbs}${type}${lag > 0 ? "+" : ""}${lag ? `${lag}d` : ""}`]
-                : [];
-            })
-            .join(", ") || "—"
-        );
-      default:
-        return "";
-    }
-  }
-
   const todayX = x(today) + dayWidth / 2;
 
   const command = (
-    kind: keyof typeof shortcuts,
+    kind: Exclude<keyof typeof shortcuts, "details">,
     disabled: boolean,
     run: () => void,
   ): TaskCommand => ({
@@ -1293,11 +1746,17 @@ export function PlanView({
   const durationCommand: TaskCommand = {
     name: editText.bulkDuration,
     disabled: disabled || !canEditDuration,
-    run: () => setBulkDuration(true),
+    run: () => {
+      const row = scroll.current?.querySelector(".selected-task .task-edit");
+      // The popup takes the focus instead of the row.
+      focusTask.current = undefined;
+      setBulkDuration(menu ?? (row ? below(row) : { x: 80, y: 80 }));
+    },
   };
   const taskCommands: TaskCommand[] = [
     {
       name: tracking.details,
+      keys: shortcuts.details,
       disabled: !singleTask,
       run: () => openDetail(singleTask?.id),
     },
@@ -1362,14 +1821,292 @@ export function PlanView({
     if (wbs.waiting) return `${editText.awaitingAutomatic} · ${pending}`;
     return pending;
   };
+  const applyState = (): { icon: IconName; label?: string; name: string } => {
+    if (wbs.applying)
+      return { icon: "busy", label: editText.stateApplying, name: "busy" };
+    if (conflictCount)
+      return { icon: "warning", label: editText.stateConflict, name: "failed" };
+    if (wbs.applyFailed)
+      return { icon: "warning", label: editText.stateFailed, name: "failed" };
+    if (!wbs.changes.length) return { icon: "done", name: "done" };
+    if (wbs.waiting)
+      return { icon: "waiting", label: editText.stateWaiting, name: "waiting" };
+    return { icon: "apply", name: "pending" };
+  };
   const tableHint = () => {
-    if (tableNotice) return tableNotice;
     if (entry) return entry.id ? editText.renameHint : editText.addHint;
-    if (editingPredecessors) return scheduleText.dependencyHint;
     if (tabLeaves) return editText.tabLeaves;
-    if (selectedCount > 1 && !canEditDuration) return editText.bulkCondition;
     return selectedCount ? editText.tabHint : editText.selectHint;
   };
+  const menuNotes = [
+    ...(selectedCount > 1 ? [editText.selected(selectedCount)] : []),
+    ...(selectedCount > 1 && !canEditDuration ? [editText.bulkCondition] : []),
+  ];
+  const showToday = () => {
+    if (scroll.current) scroll.current.scrollLeft = todayX - width / 2;
+  };
+  const openTool = (kind: "columns" | "keys", at?: Point) => {
+    const button = planButton.current;
+    setTool({ kind, at: at ?? (button ? below(button) : { x: 80, y: 80 }) });
+  };
+  const columnSettings = () => (
+    <ColumnSettings
+      columns={tableColumns}
+      layout={customColumns}
+      language={language}
+      disabled={!wbs.canSaveLayout}
+      taskWidth={taskResize.width}
+      onChange={wbs.setColumnLayout}
+      onResize={resizeTask}
+    />
+  );
+  const predecessorTask = findTask(predecessorsOf?.id);
+  const linkEditable =
+    !disabled && Boolean(config && plan.scheduleFields?.dependencyText);
+  const linkedTask = plan.tasks.get(selectedLink?.to ?? "");
+  const linkedFrom = plan.tasks.get(selectedLink?.from ?? "");
+  const selectedDependency =
+    linkEditable && linkedTask
+      ? dependenciesIn(linkedTask).find(
+          ({ from }) => from === selectedLink?.from,
+        )
+      : undefined;
+  // The name column can move, so the drop line follows its position.
+  const nameOffset = () =>
+    tablePane.current?.querySelector<HTMLElement>('th[data-column="task"]')
+      ?.offsetLeft ?? 0;
+  const lastRoot = () => planRows.findLast(({ depth }) => depth === 0)?.task;
+
+  function dependencyEditor(task: Task, floating: boolean) {
+    if (!config) return null;
+    return (
+      <DependencyEditor
+        key={task.id}
+        task={task}
+        rows={planRows}
+        tasks={plan.tasks}
+        calendar={config.calendar}
+        language={language}
+        editable={wbs.editable && Boolean(plan.scheduleFields?.dependencyText)}
+        disabled={disabled}
+        floating={floating}
+        onEdit={(dependencies) => updateDependencies(task, dependencies)}
+        onRefuse={setTableNotice}
+      />
+    );
+  }
+
+  function taskPanel(task: Task) {
+    const shown = schedule?.dates.get(task.id);
+    const start = shown?.start ?? task.start;
+    const finish = shown?.finish ?? task.finish;
+    const onEdit = (patch: Partial<Task>) =>
+      wbs.edit({ kind: "schedule", id: task.id, patch });
+    return (
+      <TaskDetails
+        key={task.id}
+        task={task}
+        language={language}
+        store={store}
+        today={isoDate(today) ?? ""}
+        start={start}
+        progress={schedule?.progress.get(task.id)}
+        summary={parentIds.has(task.id)}
+        editable={wbs.editable}
+        disabled={disabled}
+        blocked={editText.blocked}
+        canTrackProgress={Boolean(plan.scheduleFields?.progress)}
+        canWriteActualFinish={Boolean(plan.scheduleFields?.actualFinish)}
+        onEdit={onEdit}
+        onAbandon={setUnsaved}
+      >
+        <section className="detail-section" aria-label={scheduleText.schedule}>
+          <h3>{scheduleText.schedule}</h3>
+          {wbs.editable &&
+          config &&
+          scheduleEditable &&
+          !parentIds.has(task.id) ? (
+            <TaskScheduleEditor
+              task={task}
+              deadlineEditable={Boolean(plan.scheduleFields?.deadline)}
+              alapEditable={Boolean(plan.scheduleFields?.mode?.options?.alap)}
+              start={start}
+              finish={finish}
+              calendar={config.calendar}
+              language={language}
+              disabled={disabled}
+              blocked={editText.blocked}
+              onEdit={onEdit}
+              onAbandon={setUnsaved}
+              onHelp={openHelp}
+            />
+          ) : (
+            <p>{scheduleText.dates(start ?? "—", finish ?? "—")}</p>
+          )}
+          {wbs.editable && plan.settings && !scheduleEditable && (
+            <p className="secondary">{scheduleText.missingFields}</p>
+          )}
+        </section>
+        {config && task.status !== "cancelled" && (
+          <section
+            className="detail-section"
+            aria-label={scheduleText.predecessor}
+          >
+            <h3 className="field-name">
+              {scheduleText.predecessor}
+              <HelpButton
+                topic="predecessors"
+                language={language}
+                onOpen={openHelp}
+              />
+            </h3>
+            {dependencyEditor(task, false)}
+          </section>
+        )}
+      </TaskDetails>
+    );
+  }
+
+  /** Messages over the bottom of the plan, so the table never moves. */
+  function notices() {
+    const closeLabel = editText.closeNotice;
+    const lasting = (
+      key: string,
+      kind: "status" | "alert",
+      value: unknown,
+      content: ReactNode,
+    ) =>
+      value !== undefined &&
+      dismissed[key] !== value && (
+        <Notice
+          key={key}
+          kind={kind}
+          closeLabel={closeLabel}
+          onClose={() => dismiss(key, value)}
+        >
+          {content}
+        </Notice>
+      );
+    const anchorMissing =
+      wbs.editable && config && !config.anchor.date && !calendarOpen;
+    return (
+      <>
+        {cached && (
+          <Notice kind="status" closeLabel={closeLabel}>
+            {text.cachedPlan}
+          </Notice>
+        )}
+        {problem && (
+          <Notice
+            kind="alert"
+            closeLabel={closeLabel}
+            onClose={onDismissProblem}
+          >
+            {problem}
+          </Notice>
+        )}
+        {lasting(
+          "apply",
+          "alert",
+          applyDialogOpen ? undefined : wbs.problem,
+          applyMessage,
+        )}
+        {lasting(
+          "sync",
+          "status",
+          wbs.syncProblem,
+          <>
+            {editText.sync}{" "}
+            {wbs.syncProblem && problemText(wbs.syncProblem, language)}
+          </>,
+        )}
+        {dependencyError && (
+          <Notice
+            kind="alert"
+            closeLabel={closeLabel}
+            onClose={() => setDependencyError(undefined)}
+          >
+            {dependencyError}
+          </Notice>
+        )}
+        {wbs.rejectedCycle && (
+          <Notice
+            kind="alert"
+            closeLabel={closeLabel}
+            onClose={wbs.dismissCycle}
+          >
+            {scheduleText.cycle(cyclePath(wbs.rejectedCycle))}
+          </Notice>
+        )}
+        {anchorMissing &&
+          lasting(
+            "anchor",
+            "status",
+            true,
+            <>
+              {scheduleText.anchorRequired}{" "}
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => requestPanel("settings", true)}
+              >
+                {scheduleText.settings}
+              </button>
+            </>,
+          )}
+        {setupSaved && (
+          <Notice
+            kind="status"
+            temporary
+            closeLabel={closeLabel}
+            onClose={onSetupSeen}
+          >
+            {text.setupSuccess}
+          </Notice>
+        )}
+        {scheduleNotice && (
+          <Notice
+            key={`${scheduleNotice.id}:${scheduleNotice.text}`}
+            kind="status"
+            temporary
+            closeLabel={closeLabel}
+            onClose={() => setScheduleNotice(undefined)}
+          >
+            {scheduleNotice.text}{" "}
+            <button type="button" onClick={() => openDetail(scheduleNotice.id)}>
+              {tracking.details}
+            </button>
+          </Notice>
+        )}
+        {unsaved && (
+          <Notice
+            key={`unsaved:${unsaved}`}
+            kind="status"
+            temporary
+            closeLabel={closeLabel}
+            onClose={() => setUnsaved(undefined)}
+          >
+            {editText.valueNotSaved(unsaved)}
+          </Notice>
+        )}
+        {tableNotice && (
+          <Notice
+            key={tableNotice}
+            kind="status"
+            temporary
+            closeLabel={closeLabel}
+            onClose={() => setTableNotice(undefined)}
+          >
+            {tableNotice}
+          </Notice>
+        )}
+      </>
+    );
+  }
+
+  const status = applyState();
+  const problemTasks = new Set(schedule?.problems.map(({ id }) => id)).size;
+  const applyMessage = applyProblem({ wbs, language });
 
   return (
     <section
@@ -1377,7 +2114,7 @@ export function PlanView({
       aria-labelledby="plan-title"
       data-busy={wbs.applying || undefined}
       onKeyDown={(event) => {
-        if (!(event.metaKey || event.ctrlKey) || paletteOpen) return;
+        if (!(event.metaKey || event.ctrlKey)) return;
         const key = event.key.toLowerCase();
         if (
           !wbs.editable ||
@@ -1386,145 +2123,318 @@ export function PlanView({
             event.target.closest("input, textarea, select, [contenteditable]"))
         )
           return;
-        if (key === "c" && selectedCount) {
-          event.preventDefault();
-          copySelection();
-        }
-        if (key === "v" && clipboard.length) {
-          event.preventDefault();
-          pasteSelection();
-        }
         if (key === "z") {
           event.preventDefault();
           wbs.undo(event.shiftKey);
         }
       }}
     >
-      {paletteOpen && (
-        <CommandPalette
-          language={language}
-          onClose={onClosePalette}
-          commands={[
-            ...(wbs.editable ? [...taskCommands, ...undoCommands] : []),
-            {
-              name: editText.review,
-              disabled: cannotReview || !wbs.changes.length,
-              run: wbs.review,
-            },
-            {
-              name: scheduleText.settings,
-              disabled: disabled || !plan.settings,
-              run: () => setCalendarOpen(true),
-            },
-            {
-              name: editText.columns,
-              disabled: !wbs.canSaveLayout || !tasks.length,
-              run: () => setColumnsOpen(true),
-            },
-            {
-              name: editText.print,
-              disabled: !tasks.length,
-              run: () => setExportKind("print"),
-            },
-            {
-              name: editText.downloadSvg,
-              disabled: !tasks.length,
-              run: () => setExportKind("svg"),
-            },
-          ]}
-        />
-      )}
-      <div className="plan-toolbar">
-        <div className="plan-heading">
-          <h2 id="plan-title" ref={headingRef} tabIndex={-1}>
-            {plan.project.title}
-          </h2>
-          <p className="secondary">{text.taskCount(planRows.length)}</p>
-          {cached && <p role="status">{text.cachedPlan}</p>}
-          {sharedFile && (
-            <details className="shared-settings">
-              <summary>{text.setupShared(sharedFile.repository)}</summary>
-              <p className="settings-note">{text.setupSharedScope}</p>
-              <a href={sharedFile.url} target="_blank" rel="noreferrer">
-                {text.setupSharedFile}
-              </a>
-            </details>
-          )}
-          {setupSaved && <p role="status">{text.setupSuccess}</p>}
-          {!plan.settings && plan.canInitialize && (
-            <button type="button" onClick={onSetup}>
-              {text.setup}
-            </button>
-          )}
-        </div>
-        {tasks.length > 0 && (
-          <div className="chart-controls">
-            <details
-              className="plan-export-menu"
-              onBlur={(event) => {
-                if (!event.currentTarget.contains(event.relatedTarget)) {
-                  event.currentTarget.open = false;
-                }
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== "Escape" || !event.currentTarget.open) return;
-                event.stopPropagation();
-                event.currentTarget.open = false;
-                event.currentTarget.querySelector("summary")?.focus();
-              }}
-            >
-              <summary>{editText.export}</summary>
-              <div className="plan-export-options">
+      <header className="plan-bar">
+        <h1 id="plan-title" ref={headingRef} tabIndex={-1}>
+          <MenuButton
+            buttonRef={planButton}
+            className="plan-menu-button"
+            label={plan.project.title}
+            content={plan.project.title}
+          >
+            {(close) => (
+              <>
+                {/* A narrow window has no room for these in the bar. */}
+                {[
+                  ...(wbs.editable ? undoCommands : []),
+                  { name: text.today, run: showToday, disabled: false },
+                  {
+                    name: editText.columns,
+                    run: () => openTool("columns"),
+                    disabled: !wbs.canSaveLayout,
+                  },
+                ].map(({ name, run, disabled }) => (
+                  <button
+                    key={name}
+                    type="button"
+                    className="narrow-only"
+                    disabled={disabled}
+                    onClick={() => {
+                      close();
+                      run();
+                    }}
+                  >
+                    {name}
+                  </button>
+                ))}
+                <hr className="narrow-only" />
+                <button type="button" onClick={onBack}>
+                  {text.back}
+                </button>
+                {plan.settings && (
+                  <button
+                    type="button"
+                    disabled={wbs.applying || applyDialogOpen}
+                    onClick={() => {
+                      close();
+                      requestPanel("settings", true);
+                    }}
+                  >
+                    {scheduleText.settings}
+                  </button>
+                )}
+                {!plan.settings && plan.canInitialize && (
+                  <button type="button" onClick={onSetup}>
+                    {text.setup}
+                  </button>
+                )}
+                <p className="menu-note task-count">
+                  {text.taskCount(planRows.length)}
+                </p>
+                {plan.hasDrafts && (
+                  <div className="menu-note draft-help">
+                    <p>{text.draftHelp}</p>
+                    {plan.projectUrl?.startsWith("https://github.com/") && (
+                      <a
+                        href={plan.projectUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        {text.projectOnGitHub}
+                      </a>
+                    )}
+                    <a
+                      href={`https://docs.github.com/${language}/issues/planning-and-tracking-with-projects/managing-items-in-your-project/converting-draft-issues-to-issues`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {text.draftGuide}
+                    </a>
+                  </div>
+                )}
+                <hr />
                 {(["print", "svg"] as const).map((kind) => (
                   <button
                     key={kind}
                     type="button"
-                    onClick={(event) => {
-                      const menu = event.currentTarget.closest("details");
-                      if (menu) {
-                        menu.open = false;
-                        menu.querySelector("summary")?.focus();
-                      }
+                    disabled={!tasks.length}
+                    onClick={() => {
+                      close();
                       setExportKind(kind);
                     }}
                   >
                     {kind === "print" ? editText.print : editText.downloadSvg}
                   </button>
                 ))}
-              </div>
-            </details>
-            <button
-              type="button"
-              disabled={!wbs.canSaveLayout}
-              aria-expanded={columnsOpen}
-              onClick={() => setColumnsOpen(!columnsOpen)}
-            >
-              {editText.columns}
-            </button>
-            <fieldset className="segmented" aria-label={text.view}>
-              {scales.map((unit) => (
                 <button
-                  key={unit}
                   type="button"
-                  aria-pressed={scale === unit}
-                  onClick={() => changeScale(unit)}
+                  onClick={() => {
+                    close();
+                    openTool("keys");
+                  }}
                 >
-                  {text[unit]}
+                  {editText.keys}
                 </button>
-              ))}
-            </fieldset>
-            <button
-              type="button"
-              onClick={() => {
-                if (scroll.current)
-                  scroll.current.scrollLeft = todayX - width / 2;
-              }}
-            >
-              {text.today}
-            </button>
-          </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    close();
+                    openHelp();
+                  }}
+                >
+                  {helpMessages[language].title}
+                </button>
+                <hr />
+                {appSettings}
+              </>
+            )}
+          </MenuButton>
+        </h1>
+        {wbs.editable && (
+          <IconButton
+            icon="add"
+            label={repository ? editText.add : text.setup}
+            keys={repository ? shortcuts.add : undefined}
+            disabled={repository ? disabled : false}
+            onClick={() =>
+              repository ? beginName(activeTask, true) : onSetup()
+            }
+          />
         )}
-      </div>
+        {wbs.editable &&
+          undoCommands.map(({ name, keys, disabled, run }, index) => (
+            <IconButton
+              key={name}
+              icon={index ? "redo" : "undo"}
+              className="wide-only"
+              label={name}
+              keys={keys}
+              disabled={disabled}
+              onClick={run}
+            />
+          ))}
+        <span className="bar-space" />
+        <MenuButton
+          className="icon-button wide-only columns-button"
+          label={editText.columns}
+          tip={editText.columns}
+          content={<Icon name="columns" />}
+        >
+          {columnSettings}
+        </MenuButton>
+        <fieldset className="segmented" aria-label={text.view}>
+          {scales.map((unit) => (
+            <button
+              key={unit}
+              type="button"
+              aria-pressed={scale === unit}
+              onClick={() => changeScale(unit)}
+            >
+              {text[unit]}
+            </button>
+          ))}
+        </fieldset>
+        <IconButton
+          icon="today"
+          className="wide-only"
+          label={text.today}
+          onClick={showToday}
+        />
+        {schedule && schedule.problems.length > 0 && (
+          <MenuButton
+            className="bar-button issues-button"
+            label={`${tracking.problems} (${problemTasks})`}
+            tip={tracking.problems}
+            content={
+              <>
+                <Icon name="warning" />
+                {problemTasks}
+              </>
+            }
+          >
+            {(close) => (
+              <ScheduleIssues
+                language={language}
+                problems={schedule.problems}
+                rows={planRows}
+                canConfirm={
+                  !disabled && Boolean(plan.scheduleFields?.actualFinish)
+                }
+                onSelect={(id) => {
+                  close();
+                  openDetail(id);
+                  const index = tasks.findIndex(({ task }) => task.id === id);
+                  if (index >= 0)
+                    virtualizer.scrollToIndex(index, { align: "center" });
+                  const bar = geometry.bars.get(id);
+                  if (bar && scroll.current)
+                    scroll.current.scrollLeft = x(bar.start) - width / 3;
+                }}
+                onConfirm={(dates) => {
+                  if (wbs.edit({ kind: "confirmFinishes", dates })) close();
+                }}
+              />
+            )}
+          </MenuButton>
+        )}
+        {(wbs.editable || wbs.changes.length > 0) && (
+          <MenuButton
+            buttonRef={applyButton}
+            className={`bar-button apply-button apply-${status.name}`}
+            label={`${editText.applyMode} · ${applyStatus()}`}
+            tip={applyStatus()}
+            content={
+              <>
+                <Icon name={status.icon} />
+                {status.label && (
+                  <span className="apply-state">{status.label}</span>
+                )}
+                {wbs.changes.length > 0 && wbs.changes.length}
+              </>
+            }
+          >
+            {(close) => (
+              <>
+                <section className="apply-summary">
+                  <h2>{applyStatus()}</h2>
+                  {applyMessage && (
+                    <p className="field-error">{applyMessage}</p>
+                  )}
+                  {conflictCount > 0 ? (
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => {
+                        close();
+                        requestPanel("conflicts", true);
+                      }}
+                    >
+                      {editText.resolveConflicts}
+                    </button>
+                  ) : (
+                    wbs.changes.length > 0 && (
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={cannotReview}
+                        onClick={() => {
+                          close();
+                          wbs.review();
+                        }}
+                      >
+                        {wbs.problem ? editText.retry : editText.review}
+                      </button>
+                    )
+                  )}
+                </section>
+                {wbs.editable && (
+                  <section className="apply-mode">
+                    <h2 id="apply-mode">{editText.applyMode}</h2>
+                    <fieldset
+                      className="segmented"
+                      aria-labelledby="apply-mode"
+                    >
+                      {(["manual", "automatic"] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          disabled={wbs.applying || wbs.reviewing}
+                          aria-pressed={wbs.applyMode === mode}
+                          onClick={() => wbs.changeApplyMode(mode)}
+                        >
+                          {editText[mode]}
+                        </button>
+                      ))}
+                    </fieldset>
+                    <p>{editText.applyModeHint[wbs.applyMode]}</p>
+                  </section>
+                )}
+                {wbs.changes.length > 0 && wbs.editable && (
+                  <section>
+                    <button
+                      type="button"
+                      className="danger-outline"
+                      disabled={wbs.applying || calendarOpen}
+                      onClick={() => {
+                        close();
+                        wbs.confirmDiscard(true);
+                      }}
+                    >
+                      {editText.discard}
+                    </button>
+                    {wbs.applying && !wbs.savingSettings && (
+                      <p>{editText.discardAfterApply}</p>
+                    )}
+                  </section>
+                )}
+              </>
+            )}
+          </MenuButton>
+        )}
+      </header>
+      <p role="status" className="visually-hidden apply-status">
+        {applyStatus()}
+      </p>
+      {wbs.editable && (
+        <p id="table-hint" className="visually-hidden">
+          {tableHint()}
+        </p>
+      )}
       {exportKind && tasks.length > 0 && (
         <PlanExport
           kind={exportKind}
@@ -1535,255 +2445,55 @@ export function PlanView({
             width: id === "task" ? 250 : id === "wbs" ? 55 : 115,
           }))}
           rows={planRows}
-          cell={exportCell}
+          cell={textOf}
           geometry={geometry}
           markers={markers}
+          dayLabel={
+            scale === "day"
+              ? (day) => ({
+                  date: label.format(dateOf(day)),
+                  weekday: weekdayOf(day, language),
+                })
+              : undefined
+          }
+          daysOff={daysOff}
           first={firstDay}
           end={endDay}
           dayWidth={dayWidth}
           onClose={() => setExportKind(undefined)}
         />
       )}
-      {columnsOpen && (
-        <ColumnSettings
-          columns={tableColumns}
-          layout={customColumns}
+      {tool && (
+        <Popup
+          at={tool.at}
+          label={tool.kind === "columns" ? editText.columns : editText.keys}
+          onClose={(restoreFocus) => {
+            setTool(undefined);
+            if (restoreFocus) planButton.current?.focus();
+          }}
+        >
+          {tool.kind === "columns" ? (
+            columnSettings()
+          ) : (
+            <TableHelp language={language} />
+          )}
+        </Popup>
+      )}
+      {help && (
+        <HelpDialog
+          topic={help.topic}
           language={language}
-          disabled={!wbs.canSaveLayout}
-          onChange={wbs.setColumnLayout}
+          onClose={() => setHelp(undefined)}
         />
       )}
-      {plan.settings && (
-        <div className="wbs-actions">
-          {wbs.editable && (
-            <button
-              type="button"
-              ref={calendarButton}
-              disabled={wbs.applying || applyDialogOpen}
-              aria-expanded={calendarOpen}
-              aria-controls={calendarOpen ? "plan-settings" : undefined}
-              onClick={() =>
-                calendarOpen ? closeCalendar() : setCalendarOpen(true)
-              }
-            >
-              {scheduleText.settings}
-            </button>
-          )}
-          {!config?.anchor.date && (
-            <p className="secondary">{scheduleText.anchorRequired}</p>
-          )}
-        </div>
-      )}
-      {calendarOpen && (
-        <CalendarEditor
-          plan={plan}
-          language={language}
-          id="plan-settings"
-          disabled={wbs.applying || wbs.rateBlocked}
-          saving={wbs.savingSettings}
-          onPreview={setCalendarPreview}
-          onSave={(value, original) =>
-            wbs.saveCalendar(value.calendar, value.anchor, original)
-          }
-          onClose={closeCalendar}
-        />
-      )}
-      {(wbs.editable || wbs.changes.length > 0) && (
-        <div className="wbs-actions wbs-toolbar">
-          {wbs.editable && (
-            <label>
-              {editText.applyMode}{" "}
-              <select
-                value={wbs.applyMode}
-                disabled={wbs.applying || wbs.reviewing}
-                onChange={(event) =>
-                  wbs.changeApplyMode(
-                    event.currentTarget.value === "automatic"
-                      ? "automatic"
-                      : "manual",
-                  )
-                }
-              >
-                <option value="manual">{editText.manual}</option>
-                <option value="automatic">{editText.automatic}</option>
-              </select>
-            </label>
-          )}
-          {wbs.changes.length > 0 &&
-            (wbs.applyMode === "manual" || wbs.problem || !wbs.waiting) && (
-              <button
-                type="button"
-                onClick={wbs.review}
-                disabled={cannotReview}
-              >
-                {wbs.problem ? editText.retry : editText.review}
-              </button>
-            )}
-          {(wbs.editable || wbs.changes.length > 0 || wbs.applying) && (
-            <p role="status" className="secondary">
-              {applyStatus()}
-            </p>
-          )}
-          {wbs.applying &&
-            !wbs.savingSettings &&
-            !applyDialogOpen &&
-            wbs.changes.length > 0 && (
-              <p className="secondary">{editText.discardAfterApply}</p>
-            )}
-        </div>
-      )}
-      <WbsPanel wbs={wbs} language={language} />
       {applyDialogOpen && <ApplyDialog wbs={wbs} language={language} />}
-      {scheduleNotice && (
-        <p role="status" className="notice">
-          {scheduleNotice.text}{" "}
-          <button type="button" onClick={() => openDetail(scheduleNotice.id)}>
-            {tracking.details}
-          </button>
-        </p>
-      )}
-      {dependencyError && (
-        <p role="alert" className="notice error">
-          {dependencyError}
-        </p>
-      )}
-      {wbs.rejectedCycle && (
-        <p role="alert" className="notice error">
-          {scheduleText.cycle(cyclePath(wbs.rejectedCycle))}
-        </p>
-      )}
-      {schedule && schedule.problems.length > 0 && (
-        <ScheduleIssues
-          language={language}
-          problems={schedule.problems}
-          tasks={plan.tasks}
-          canConfirm={!disabled && Boolean(plan.scheduleFields?.actualFinish)}
-          onSelect={(id) => {
-            selectTask(id);
-            setDetailId(id);
-            const index = tasks.findIndex(({ task }) => task.id === id);
-            if (index >= 0)
-              virtualizer.scrollToIndex(index, { align: "center" });
-            const bar = geometry.bars.get(id);
-            if (bar && scroll.current)
-              scroll.current.scrollLeft = x(bar.start) - width / 3;
-          }}
-          onConfirm={(dates) => wbs.edit({ kind: "confirmFinishes", dates })}
-        />
-      )}
-      {detailTask && (
-        <TaskDetails
-          key={JSON.stringify([
-            detailTask.id,
-            detailTask.status,
-            detailTask.actualFinish,
-            detailTask.progress,
-            detailTask.assignees,
-          ])}
-          headingRef={detailHeading}
-          task={detailTask}
-          language={language}
-          store={store}
-          today={isoDate(today) ?? ""}
-          start={schedule?.dates.get(detailTask.id)?.start ?? detailTask.start}
-          progress={schedule?.progress.get(detailTask.id)}
-          summary={parentIds.has(detailTask.id)}
-          editable={!disabled}
-          canTrackProgress={Boolean(plan.scheduleFields?.progress)}
-          canWriteActualFinish={Boolean(plan.scheduleFields?.actualFinish)}
-          onEdit={(patch) =>
-            wbs.edit({ kind: "schedule", id: detailTask.id, patch })
-          }
-          onClose={() => {
-            setDetailId(undefined);
-            if (wbs.editable) focusTask.current = { id: detailTask.id };
-          }}
-        />
-      )}
-      {detailTask &&
-        wbs.editable &&
-        config &&
-        scheduleEditable &&
-        !parentIds.has(detailTask.id) && (
-          <TaskScheduleEditor
-            key={JSON.stringify([
-              detailTask.id,
-              detailTask.mode,
-              detailTask.duration,
-              detailTask.start,
-              detailTask.finish,
-              detailTask.deadline,
-              detailTask.fixedStart,
-              detailTask.fixedFinish,
-              detailTask.startNoEarlierThan,
-              detailTask.startNoLaterThan,
-              detailTask.finishNoEarlierThan,
-              detailTask.finishNoLaterThan,
-            ])}
-            task={detailTask}
-            deadlineEditable={Boolean(plan.scheduleFields?.deadline)}
-            alapEditable={Boolean(plan.scheduleFields?.mode?.options?.alap)}
-            start={
-              schedule?.dates.get(detailTask.id)?.start ?? detailTask.start
-            }
-            finish={
-              schedule?.dates.get(detailTask.id)?.finish ?? detailTask.finish
-            }
-            calendar={config.calendar}
-            language={language}
-            disabled={disabled}
-            onEdit={(patch) => {
-              if (wbs.edit({ kind: "schedule", id: detailTask.id, patch }))
-                focusDetail.current = "saved";
-            }}
-          />
-        )}
-      {detailTask && config && detailTask.status !== "cancelled" && (
-        <DependencyEditor
-          key={detailTask.id}
-          task={detailTask}
-          rows={planRows}
-          tasks={plan.tasks}
-          calendar={config.calendar}
-          language={language}
-          editable={
-            wbs.editable && Boolean(plan.scheduleFields?.dependencyText)
-          }
-          disabled={disabled}
-          onEdit={(dependencies) =>
-            updateDependencies(detailTask, dependencies)
-          }
-        />
-      )}
-      {detailTask && wbs.editable && plan.settings && !scheduleEditable && (
-        <p className="secondary">{scheduleText.missingFields}</p>
-      )}
-      {plan.hasDrafts && (
-        <p className="notice draft-help">
-          {text.draftHelp}{" "}
-          {plan.projectUrl?.startsWith("https://github.com/") && (
-            <>
-              <a href={plan.projectUrl} target="_blank" rel="noreferrer">
-                {text.projectOnGitHub}
-              </a>{" "}
-            </>
-          )}
-          <a
-            href={`https://docs.github.com/${language}/issues/planning-and-tracking-with-projects/managing-items-in-your-project/converting-draft-issues-to-issues`}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {text.draftGuide}
-          </a>
-        </p>
-      )}
       {removing && (
-        <RemoveDialog
-          message={removing.message}
-          language={language}
-          automatic={wbs.applyMode === "automatic"}
+        <ConfirmDialog
+          label={editText.remove}
+          confirm={editText.remove}
+          cancel={editText.cancel}
           disabled={disabled}
-          onRemove={() => {
+          onConfirm={() => {
             setRemoving(undefined);
             removeTasks(removing.ids);
           }}
@@ -1791,12 +2501,35 @@ export function PlanView({
             setRemoving(undefined);
             if (activeTask) focusTask.current = { id: activeTask.id };
           }}
-        />
+        >
+          <p>{removing.message}</p>
+          <p>
+            {editText.issueKept}{" "}
+            {wbs.applyMode === "automatic"
+              ? editText.appliesAutomatically
+              : editText.notApplied}
+          </p>
+        </ConfirmDialog>
+      )}
+      {leavingSettings && (
+        <ConfirmDialog
+          label={scheduleText.settings}
+          confirm={editText.discardSettings}
+          cancel={editText.keepSettings}
+          onConfirm={() => {
+            setLeavingSettings(undefined);
+            showPanel(leavingSettings.next, leavingSettings.focus);
+          }}
+          onClose={() => setLeavingSettings(undefined)}
+        >
+          <p>{editText.leaveSettings}</p>
+        </ConfirmDialog>
       )}
       {menu && (
         <TaskMenu
           commands={taskCommands}
           label={editText.rowActions}
+          notes={menuNotes}
           at={menu}
           onRun={(command) => {
             setMenu(undefined);
@@ -1810,108 +2543,105 @@ export function PlanView({
           }}
         />
       )}
-      {wbs.editable && (
-        <div className="table-actions">
-          <div className="wbs-actions">
-            <button
-              ref={addButton}
-              type="button"
-              disabled={addCommand.disabled}
-              onClick={addCommand.run}
-            >
-              {addCommand.name}
-            </button>
-            {selectedCount > 0 && (
-              <>
-                <strong className="selection-label">
-                  {singleTask
-                    ? editText.selectedTask(singleTask.title)
-                    : editText.selected(selectedCount)}
-                </strong>
-                <button
-                  type="button"
-                  aria-haspopup="menu"
-                  onClick={(event) => openMenu(event.currentTarget)}
-                >
-                  {editText.rowActions}
-                </button>
-              </>
-            )}
-            {selectedCount > 1 && !(bulkDuration && canEditDuration) && (
-              <button
-                type="button"
-                disabled={durationCommand.disabled}
-                onClick={durationCommand.run}
-              >
-                {durationCommand.name}
-              </button>
-            )}
-            {bulkDuration && canEditDuration && (
-              <form
-                className="wbs-actions"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const duration = Number(
-                    new FormData(event.currentTarget).get("duration"),
-                  );
-                  if (
-                    wbs.edit({
-                      kind: "bulkDuration",
-                      ids: selectedIds,
-                      duration,
-                    })
-                  )
-                    setBulkDuration(false);
-                }}
-              >
-                <label>
-                  {scheduleText.duration}{" "}
-                  <input
-                    type="number"
-                    name="duration"
-                    min="1"
-                    step="1"
-                    required
-                    disabled={disabled}
-                  />
-                </label>
-                <button type="submit" disabled={disabled}>
-                  {editText.bulkSave}
-                </button>
-                <button type="button" onClick={() => setBulkDuration(false)}>
-                  {editText.cancel}
-                </button>
-              </form>
-            )}
-            <span className="table-actions-end">
-              {undoCommands.map(({ name, keys, disabled, run }) => (
-                <button
-                  key={name}
-                  type="button"
-                  disabled={disabled}
-                  onClick={run}
-                >
-                  {name}
-                  <kbd>{keys}</kbd>
-                </button>
-              ))}
-              <TableHelp
-                language={language}
-                dependencies={Boolean(plan.scheduleFields?.dependencyText)}
+      {bulkDuration && canEditDuration && (
+        <Popup
+          at={bulkDuration}
+          label={editText.bulkDuration}
+          onClose={(restoreFocus) => {
+            setBulkDuration(undefined);
+            if (restoreFocus && activeTask)
+              focusTask.current = { id: activeTask.id };
+          }}
+        >
+          <form
+            className="wbs-actions"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const duration = Number(
+                new FormData(event.currentTarget).get("duration"),
+              );
+              if (
+                !wbs.edit({ kind: "bulkDuration", ids: selectedIds, duration })
+              )
+                return;
+              setBulkDuration(undefined);
+              if (activeTask) focusTask.current = { id: activeTask.id };
+            }}
+          >
+            <label>
+              {scheduleText.duration}{" "}
+              <input
+                type="number"
+                name="duration"
+                min="1"
+                step="1"
+                required
+                disabled={disabled}
               />
-            </span>
-          </div>
-          {!repository && <p className="secondary">{editText.setupRequired}</p>}
-          <p id="table-hint" className="table-hint secondary" role="status">
-            {tableHint()}
-          </p>
-        </div>
+            </label>
+            <button type="submit" disabled={disabled}>
+              {editText.bulkSave}
+            </button>
+          </form>
+        </Popup>
       )}
-      {tasks.length === 0 ? (
-        <p className="notice">{text.emptyPlan}</p>
-      ) : (
+      {selectedLink && selectedDependency && linkedTask && linkedFrom && (
+        <Popup
+          key={`${linkedFrom.id}-${linkedTask.id}`}
+          at={selectedLink.at}
+          label={dependencyLabels.title}
+          className="link-popup"
+          onClose={(restoreFocus) => {
+            setSelectedLink(undefined);
+            if (restoreFocus) focusTask.current = { id: linkedTask.id };
+          }}
+        >
+          <strong>{`${linkedFrom.title} → ${linkedTask.title}`}</strong>
+          <p>
+            {dependencyLabels.types[selectedDependency.type]}
+            {selectedDependency.lag !== 0 &&
+              ` · ${dependencyLabels.lagDays(selectedDependency.lag)}`}
+          </p>
+          <button
+            type="button"
+            onClick={() => removeDependency(linkedFrom.id, linkedTask)}
+            onKeyDown={(event) => {
+              if (event.key !== "Delete" && event.key !== "Backspace") return;
+              event.preventDefault();
+              event.stopPropagation();
+              removeDependency(linkedFrom.id, linkedTask);
+            }}
+          >
+            {dependencyLabels.removeLink}
+            <kbd>Delete</kbd>
+          </button>
+        </Popup>
+      )}
+      {predecessorTask && predecessorsOf && config && (
+        <Popup
+          at={predecessorsOf.at}
+          label={`${predecessorTask.title} · ${scheduleText.predecessor}`}
+          className="predecessor-popup"
+          onClose={(restoreFocus) => {
+            setPredecessorsOf(undefined);
+            if (restoreFocus)
+              focusTask.current = {
+                id: predecessorTask.id,
+                cell: predecessorsOf.byKey,
+              };
+          }}
+        >
+          {dependencyEditor(predecessorTask, true)}
+          <HelpButton
+            topic="predecessors"
+            language={language}
+            onOpen={openHelp}
+          />
+        </Popup>
+      )}
+      <div className="plan-workspace" style={layoutStyle}>
         <section
-          className="plan-scroll"
+          className={`plan-scroll${wbs.editable ? " editable" : ""}`}
           ref={scroll}
           // biome-ignore lint/a11y/noNoninteractiveTabindex: The scroll container needs keyboard access even when task links are focusable.
           tabIndex={0}
@@ -1925,129 +2655,205 @@ export function PlanView({
             }}
           >
             <span ref={beforeTable} className="focus-marker" tabIndex={-1} />
-            <table
-              className="table-pane"
-              aria-label={text.table}
-              aria-rowcount={rows.length + 1}
-              ref={tablePane}
-              style={layoutStyle}
-            >
-              <thead className="table-header">
-                {table.getHeaderGroups().map((group) => (
-                  <tr className="table-row" key={group.id} aria-rowindex={1}>
-                    {group.headers.map((header) => (
-                      <th
-                        scope="col"
-                        key={header.id}
-                        data-column={header.column.id}
-                      >
-                        {String(header.column.columnDef.header)}
-                      </th>
-                    ))}
-                  </tr>
-                ))}
-              </thead>
-              <tbody
-                className="table-body"
-                style={{ height: rows.length * rowHeight }}
+            <div className="table-side">
+              <table
+                className="table-pane"
+                aria-label={text.table}
+                aria-rowcount={rows.length + 1}
+                ref={tablePane}
               >
-                {visible.map(({ index }) => {
-                  const row = rows[index];
-                  return (
-                    <tr
-                      aria-rowindex={index + 2}
-                      className={`table-row task-row${row.original.task.status === "cancelled" ? " cancelled-task" : ""}${detailId === row.original.task.id ? " detailed-task" : ""}${selectedIds.has(row.original.task.id) ? " selected-task" : ""}`}
-                      key={
-                        rowKeys.get(row.original.task.id) ??
-                        row.original.task.id
-                      }
-                      style={{ top: index * rowHeight }}
-                      onClick={
-                        wbs.editable && row.original.task.id !== newRowId
-                          ? (event) => {
-                              if (
-                                event.target instanceof Element &&
-                                !event.target.closest("button, input, a")
-                              )
-                                clickTask(event, row.original.task.id);
-                            }
-                          : undefined
-                      }
-                      onContextMenu={
-                        wbs.editable && row.original.task.id !== newRowId
-                          ? (event) => {
-                              if (
-                                event.target instanceof Element &&
-                                event.target.closest("input")
-                              )
-                                return;
-                              event.preventDefault();
-                              const { id } = row.original.task;
-                              if (!selectedIds.has(id)) selectTask(id);
-                              setMenu({ x: event.clientX, y: event.clientY });
-                            }
-                          : undefined
-                      }
-                      onDragOver={
-                        wbs.editable
-                          ? (event) => {
-                              if (
-                                !disabled &&
-                                dragged.current &&
-                                dragged.current !== row.original.task.id
-                              ) {
-                                event.preventDefault();
-                                event.dataTransfer.dropEffect = "move";
-                              }
-                            }
-                          : undefined
-                      }
-                      onDrop={
-                        wbs.editable
-                          ? (event) => {
-                              const id = dragged.current;
-                              const target = row.original.task;
-                              if (!id || disabled) return;
-                              event.preventDefault();
-                              const bounds =
-                                event.currentTarget.getBoundingClientRect();
-                              const where =
-                                event.clientX - bounds.left > 170
-                                  ? "child"
-                                  : event.clientY <
-                                      bounds.top + bounds.height / 2
-                                    ? "before"
-                                    : "after";
-                              wbs.edit({
-                                kind: "move",
-                                id,
-                                target: target.id,
-                                where,
-                              });
-                              dragged.current = undefined;
-                            }
-                          : undefined
-                      }
-                    >
-                      {row.getVisibleCells().map((cell) => (
-                        <td key={cell.id} data-column={cell.column.id}>
-                          {renderCell(cell)}
-                        </td>
+                <thead
+                  className="table-header"
+                  onContextMenu={(event) => {
+                    if (!wbs.canSaveLayout) return;
+                    event.preventDefault();
+                    openTool("columns", { x: event.clientX, y: event.clientY });
+                  }}
+                >
+                  {table.getHeaderGroups().map((group) => (
+                    <tr className="table-row" key={group.id} aria-rowindex={1}>
+                      {group.headers.map((header) => (
+                        <th
+                          scope="col"
+                          key={header.id}
+                          data-column={header.column.id}
+                        >
+                          {String(header.column.columnDef.header)}
+                          {wbs.canSaveLayout && header.column.id === "task" && (
+                            <span
+                              className="column-resizer"
+                              aria-hidden="true"
+                              {...taskResize.handlers}
+                            />
+                          )}
+                        </th>
                       ))}
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  ))}
+                </thead>
+                <tbody
+                  className="table-body"
+                  ref={tableBody}
+                  style={{ height: rows.length * rowHeight }}
+                  {...rowDrag.handlers}
+                >
+                  {visible.map(({ index }) => {
+                    const row = rows[index];
+                    return (
+                      <tr
+                        aria-rowindex={index + 2}
+                        className={`table-row task-row${stateOf(row.original.task) ? ` state-${stateOf(row.original.task)}` : ""}${rowDrag.drag?.id === row.original.task.id ? " dragged-row" : ""}${selectedIds.has(row.original.task.id) ? " selected-task" : ""}`}
+                        key={
+                          rowKeys.get(row.original.task.id) ??
+                          row.original.task.id
+                        }
+                        data-row={
+                          row.original.task.id === newRowId
+                            ? undefined
+                            : row.original.task.id
+                        }
+                        style={{ top: index * rowHeight }}
+                        onClick={
+                          row.original.task.id !== newRowId
+                            ? (event) => {
+                                if (
+                                  event.target instanceof Element &&
+                                  !event.target.closest("button, input, a")
+                                )
+                                  clickTask(event, row.original.task.id);
+                              }
+                            : undefined
+                        }
+                        onContextMenu={
+                          wbs.editable && row.original.task.id !== newRowId
+                            ? (event) => {
+                                if (
+                                  event.target instanceof Element &&
+                                  event.target.closest("input")
+                                )
+                                  return;
+                                event.preventDefault();
+                                const { id } = row.original.task;
+                                if (!selectedIds.has(id)) selectTask(id);
+                                setMenu({ x: event.clientX, y: event.clientY });
+                              }
+                            : undefined
+                        }
+                      >
+                        {row.getVisibleCells().map((cell, position) => (
+                          <td key={cell.id} data-column={cell.column.id}>
+                            {!position &&
+                              wbs.editable &&
+                              row.original.task.id !== newRowId && (
+                                <span className="row-grip" aria-hidden="true">
+                                  ⠿
+                                </span>
+                              )}
+                            {renderCell(cell)}
+                            {cell.column.id === "task" &&
+                              row.original.task.id !== newRowId && (
+                                <span className="row-menu">
+                                  <button
+                                    type="button"
+                                    className="row-open"
+                                    aria-label={`${tracking.details} · ${row.original.task.title}`}
+                                    aria-expanded={
+                                      panel === "task" &&
+                                      onlyId === row.original.task.id
+                                    }
+                                    title={
+                                      wbs.editable
+                                        ? `${tracking.details} (${shortcuts.details})`
+                                        : tracking.details
+                                    }
+                                    tabIndex={wbs.editable ? -1 : 0}
+                                    onClick={() => {
+                                      const { id } = row.original.task;
+                                      if (panel === "task" && onlyId === id)
+                                        requestPanel();
+                                      else openDetail(id);
+                                    }}
+                                  >
+                                    <Icon name="panel" />
+                                  </button>
+                                  {wbs.editable && (
+                                    <button
+                                      type="button"
+                                      aria-label={`${editText.rowActions} · ${row.original.task.title}`}
+                                      aria-haspopup="menu"
+                                      title={editText.rowActions}
+                                      tabIndex={index === tabStop ? 0 : -1}
+                                      onClick={(event) =>
+                                        openMenu(
+                                          event.currentTarget,
+                                          row.original.task.id,
+                                        )
+                                      }
+                                    >
+                                      <Icon name="more" />
+                                    </button>
+                                  )}
+                                </span>
+                              )}
+                          </td>
+                        ))}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+              {wbs.canSaveLayout && (
+                <span
+                  className="table-resizer"
+                  aria-hidden="true"
+                  {...taskResize.handlers}
+                />
+              )}
+              {rowMove &&
+                movedId &&
+                !draggingSeveral(movedId) &&
+                !moveCycle && (
+                  <div
+                    className="drop-line"
+                    data-depth={rowMove.depth}
+                    style={{
+                      top: headerHeight + rowMove.row * rowHeight,
+                      left:
+                        nameOffset() + Math.min(rowMove.depth, 8) * levelIndent,
+                    }}
+                  />
+                )}
+              {tasks.length === 0 && (
+                <p className="empty-plan">{text.emptyPlan}</p>
+              )}
+              {wbs.editable && (
+                <button
+                  ref={addButton}
+                  type="button"
+                  className="add-row"
+                  disabled={repository ? addCommand.disabled : false}
+                  onClick={() =>
+                    repository ? beginName(lastRoot(), true) : onSetup()
+                  }
+                >
+                  ＋ {repository ? editText.add : text.setup}
+                </button>
+              )}
+            </div>
             <div className="chart-pane">
               <div className="chart-header" aria-hidden="true">
                 {markers.map(({ day, date, length }) => (
                   <span
-                    className="tick"
+                    className={`tick ${offClassAt(day)}`}
                     key={day}
                     style={{ left: x(day), width: dayWidth * length }}
                   >
                     {label.format(date)}
+                    {scale === "day" && (
+                      <small className="tick-weekday">
+                        {weekdayOf(day, language)}
+                      </small>
+                    )}
                   </span>
                 ))}
                 {todayX >= left && todayX <= left + width && (
@@ -2058,7 +2864,9 @@ export function PlanView({
               </div>
               <div
                 className="chart-body"
-                style={{ height: rows.length * rowHeight }}
+                style={{
+                  height: (rows.length + Number(wbs.editable)) * rowHeight,
+                }}
               >
                 <svg
                   aria-hidden="true"
@@ -2124,6 +2932,36 @@ export function PlanView({
                       <path d="M0 0L8 4L0 8Z" className="arrow-tip" />
                     </marker>
                   </defs>
+                  {visible.flatMap(({ index }) => {
+                    const { task } = tasks[index];
+                    const state = stateOf(task);
+                    const selected = selectedIds.has(task.id);
+                    return state || selected
+                      ? [
+                          <rect
+                            key={task.id}
+                            className={`row-tint${state ? ` state-${state}` : ""}${selected ? " selected-tint" : ""}`}
+                            y={(index - firstRow) * rowHeight}
+                            width={width}
+                            height={rowHeight - 1}
+                          />,
+                        ]
+                      : [];
+                  })}
+                  {daysOff.map((off) => (
+                    <rect
+                      key={off.day}
+                      className={offClass(off)}
+                      data-day={isoDate(off.day)}
+                      x={x(off.day) - left}
+                      width={off.length * dayWidth}
+                      height={(endRow - firstRow) * rowHeight}
+                    >
+                      <title>
+                        {off.holiday ? ganttText.holiday : ganttText.weeklyOff}
+                      </title>
+                    </rect>
+                  ))}
                   {markers.map(({ day }) => (
                     <line
                       key={day}
@@ -2147,31 +2985,54 @@ export function PlanView({
                       Math.max(from.row, to.row) < firstRow
                     )
                       return [];
+                    const source = tasks[from.row].task;
+                    const target = tasks[to.row].task;
                     const startSide = type[0] === "S" ? -1 : 1;
                     const finishSide = type[1] === "S" ? -1 : 1;
-                    const start =
-                      x(startSide < 0 ? from.start : from.finish + 1) - left;
-                    const finish =
-                      x(finishSide < 0 ? to.start : to.finish + 1) - left;
+                    const start = barEdge(source.id, from, startSide) - left;
+                    const finish = barEdge(target.id, to, finishSide) - left;
                     const turn = start + startSide * 10;
-                    const target = finish + finishSide * 10;
+                    const end = finish + finishSide * 10;
                     if (
-                      Math.max(start, turn, finish, target) < 0 ||
-                      Math.min(start, turn, finish, target) > width
+                      Math.max(start, turn, finish, end) < 0 ||
+                      Math.min(start, turn, finish, end) > width
                     )
                       return [];
                     const route =
-                      startSide === -finishSide &&
-                      (target - turn) * startSide >= 0
+                      startSide === -finishSide && (end - turn) * startSide >= 0
                         ? `H${turn}V${y(to.row)}H${finish}`
-                        : `H${turn}V${y(to.row) - rowHeight / 2 + 3}H${target}V${y(to.row)}H${finish}`;
+                        : `H${turn}V${y(to.row) - rowHeight / 2 + 3}H${end}V${y(to.row)}H${finish}`;
+                    const line = `M${start} ${y(from.row)}${route}`;
                     return [
-                      <path
-                        key={`${from.row}-${to.row}`}
-                        className="dependency"
-                        d={`M${start} ${y(from.row)}${route}`}
-                        markerEnd="url(#dependency-tip)"
-                      />,
+                      <g
+                        key={`${source.id}-${target.id}`}
+                        className={`dependency-link${selectedDependency && selectedLink?.from === source.id && selectedLink.to === target.id ? " selected-link" : ""}`}
+                        data-from={source.id}
+                        data-to={target.id}
+                      >
+                        {linkEditable && (
+                          // The thin line alone would be hard to click.
+                          // biome-ignore lint/a11y/noStaticElementInteractions: The predecessor field offers the same with the keyboard.
+                          <path
+                            className="dependency-hit"
+                            d={line}
+                            onClick={({ clientX, clientY }) =>
+                              setSelectedLink({
+                                from: source.id,
+                                to: target.id,
+                                at: { x: clientX + 8, y: clientY + 8 },
+                              })
+                            }
+                          >
+                            <title>{`${source.title} → ${target.title}`}</title>
+                          </path>
+                        )}
+                        <path
+                          className="dependency"
+                          d={line}
+                          markerEnd="url(#dependency-tip)"
+                        />
+                      </g>,
                     ];
                   })}
                   {visible.flatMap(({ index }) => {
@@ -2194,6 +3055,8 @@ export function PlanView({
                     const slack = schedule?.slack.get(task.id);
                     const barClass = `task-bar${slack !== undefined && slack <= 0 ? " critical-bar" : ""}`;
                     const milestoneX = finish - dayWidth / 2;
+                    // The handles stay next to the diamond in a wide day.
+                    const handleX = milestone ? milestoneX + 14 : finish;
                     const canSchedule = scheduleEditable && !disabled && config;
                     const block = dragBlock(task, parentIds.has(task.id));
                     const draggable = Boolean(canSchedule && !block);
@@ -2213,10 +3076,6 @@ export function PlanView({
                           ]
                         : []),
                     ].join(" · ");
-                    const linkable =
-                      !disabled &&
-                      config &&
-                      plan.scheduleFields?.dependencyText;
                     const linkClass =
                       linkBlocked && task.id !== linkFrom
                         ? linkBlocked(task.id)
@@ -2262,7 +3121,7 @@ export function PlanView({
                             className="resize-handle"
                             data-task={task.id}
                             data-gesture="resize"
-                            x={finish - 5}
+                            x={handleX - 5}
                             y={y(index) - 8}
                             width={5}
                             height={16}
@@ -2270,12 +3129,12 @@ export function PlanView({
                             <title>{ganttText.resizeHandle}</title>
                           </rect>
                         )}
-                        {linkable && (
+                        {linkEditable && (
                           <circle
                             className="link-handle"
                             data-task={task.id}
                             data-gesture="link"
-                            cx={finish + 5}
+                            cx={handleX + 5}
                             cy={y(index)}
                             r={5}
                           >
@@ -2339,8 +3198,61 @@ export function PlanView({
           </div>
           <span ref={afterTable} className="focus-marker" tabIndex={-1} />
           {dragTip()}
+          {rowTip()}
         </section>
-      )}
+        {panel && (
+          <aside className="side-panel" aria-labelledby="panel-title">
+            <header className="panel-header">
+              <h2 id="panel-title" ref={panelHeading} tabIndex={-1}>
+                {panel === "settings"
+                  ? scheduleText.settings
+                  : panel === "conflicts"
+                    ? editText.conflicts
+                    : (detailTask?.title ?? tracking.details)}
+              </h2>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={tracking.close}
+                disabled={wbs.savingSettings}
+                onClick={() => requestPanel()}
+              >
+                <Icon name="close" />
+              </button>
+            </header>
+            {panel === "settings" && (
+              <CalendarEditor
+                // The form starts from the settings that can be edited.
+                key={String(wbs.editable)}
+                readOnly={!wbs.editable}
+                plan={plan}
+                language={language}
+                id="plan-settings"
+                disabled={wbs.applying || wbs.rateBlocked}
+                saving={wbs.savingSettings}
+                onPreview={setCalendarPreview}
+                onDirty={changeSettingsDirty}
+                onSave={(value, original) =>
+                  wbs.saveCalendar(value.calendar, value.anchor, original)
+                }
+                onClose={(saved) => (saved ? showPanel() : requestPanel())}
+              />
+            )}
+            {panel === "conflicts" && (
+              <Conflicts wbs={wbs} language={language} />
+            )}
+            {panel === "task" && !detailTask && (
+              <p className="secondary">
+                {selectedCount > 1
+                  ? editText.selected(selectedCount)
+                  : editText.selectForDetails}
+              </p>
+            )}
+            {detailTask && taskPanel(detailTask)}
+          </aside>
+        )}
+      </div>
+      <div className="plan-notices">{notices()}</div>
     </section>
   );
 }

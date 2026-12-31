@@ -1,7 +1,14 @@
-import { type RefObject, useState } from "react";
+import type { ReactNode } from "react";
+import { useState } from "react";
+import { progressEdit } from "./cell-edits";
+import { FieldInput } from "./field-input";
+import { Icon } from "./icon";
 import type { Language } from "./messages";
-import type { PlanStore, Task } from "./plan";
+import type { PlanStore, Task, TaskRow } from "./plan";
 import type { ScheduleProblem } from "./schedule";
+
+const workdays = (days: number) =>
+  `${days} ${days === 1 ? "workday" : "workdays"}`;
 
 export const trackingMessages = {
   ja: {
@@ -11,15 +18,15 @@ export const trackingMessages = {
     noDescription: "説明はありません。",
     assignees: "担当者",
     assigneeHint: "GitHub のユーザー名をカンマで区切って入力",
-    saveAssignees: "担当者を更新",
     unknownAssignee:
       "リポジトリで担当者に指定できるユーザー名を確認してください。",
     assigneeError: "担当者を取得できませんでした。もう一度お試しください。",
     progress: "進捗率",
-    saveProgress: "進捗率を更新",
-    actualFinish: "実際の終了日",
-    plannedFinish: "終了予定日",
-    confirmFinishes: "仮の終了日をまとめて確定",
+    progressLabel: "進捗率（%）",
+    invalidProgress: "0 から 100 までの数値を入力してください。",
+    invalidFinish: "開始日以降の日付を入力してください。",
+    actualFinish: "作業が終わった日",
+    confirmFinishes: "終了日を保存",
     complete: "タスクを完了",
     reopen: "タスクを再開",
     open: "未完了",
@@ -28,17 +35,22 @@ export const trackingMessages = {
     workingDays: (days: number) => `${days} 稼働日`,
     slack: "余裕",
     critical: "クリティカル",
-    problems: "日程の問題",
+    problems: "確認が必要なタスク",
+    openTask: "タスクの詳細を開く",
     dependency: (from: string, days: number) =>
-      `${from} との依存関係を守るには ${days} 稼働日足りません。`,
-    deadline: (days: number) => `期限を ${days} 稼働日超過しています。`,
-    constraint: (days: number) => `日付の制約と ${days} 稼働日の差があります。`,
+      `「${from}」との順序を守るには、あと ${days} 稼働日後ろにずらす必要があります。`,
+    deadline: (days: number) => `終了日が、期限を ${days} 稼働日過ぎています。`,
+    constraint: (days: number) =>
+      `日付の制約と ${days} 稼働日ずれています。制約か日程を見直してください。`,
     planFinish: (days: number) =>
-      `計画の終了日を ${days} 稼働日超過しています。`,
+      `終了日が、プランの終了日を ${days} 稼働日過ぎています。`,
     actualBeforeStart: (days: number) =>
-      `実際の終了日が開始日より ${days} 稼働日前です。`,
-    provisional: "GitHub の終了日を確認してください。",
-    save: "更新",
+      `作業が終わった日が、開始日より ${days} 稼働日早くなっています。`,
+    cycle: (path: string) => `先行タスクが循環しています: ${path}`,
+    provisionalTitle: "作業が終わった日の確認",
+    provisional:
+      "GitHub で完了にしたタスクです。完了にした日を、作業が終わった日として仮に使っています。",
+    provisionalAction: "違っていれば日付を直して、保存してください。",
   },
   en: {
     details: "Task details",
@@ -47,15 +59,15 @@ export const trackingMessages = {
     noDescription: "No description.",
     assignees: "Assignees",
     assigneeHint: "Enter GitHub usernames separated by commas",
-    saveAssignees: "Update assignees",
     unknownAssignee:
       "Check that each username can be assigned in the repository.",
     assigneeError: "Could not load assignees. Try again.",
     progress: "Progress",
-    saveProgress: "Update progress",
+    progressLabel: "Progress (%)",
+    invalidProgress: "Enter a number from 0 to 100.",
+    invalidFinish: "Enter a date on or after the start.",
     actualFinish: "Actual finish",
-    plannedFinish: "Planned finish",
-    confirmFinishes: "Confirm provisional finish dates",
+    confirmFinishes: "Save finish dates",
     complete: "Complete task",
     reopen: "Reopen task",
     open: "Open",
@@ -64,23 +76,27 @@ export const trackingMessages = {
     workingDays: (days: number) => `${days} workdays`,
     slack: "Slack",
     critical: "Critical",
-    problems: "Schedule issues",
+    problems: "Tasks to check",
+    openTask: "Open the task details",
     dependency: (from: string, days: number) =>
-      `Dependency on ${from} requires ${days} more workdays.`,
-    deadline: (days: number) => `The deadline is exceeded by ${days} workdays.`,
+      `This must move ${workdays(days)} later to follow “${from}”.`,
+    deadline: (days: number) =>
+      `The finish is ${workdays(days)} after the deadline.`,
     constraint: (days: number) =>
-      `The date conflicts with a constraint by ${days} workdays.`,
+      `The dates are ${workdays(days)} outside a date constraint. Review the constraint or the schedule.`,
     planFinish: (days: number) =>
-      `The plan finish is exceeded by ${days} workdays.`,
+      `The finish is ${workdays(days)} after the plan finish.`,
     actualBeforeStart: (days: number) =>
-      `The actual finish is ${days} workdays before the start.`,
-    provisional: "Review the finish date from GitHub.",
-    save: "Update",
+      `The actual finish is ${workdays(days)} before the start.`,
+    cycle: (path: string) => `The predecessors form a circle: ${path}`,
+    provisionalTitle: "Check when the work finished",
+    provisional:
+      "These tasks were closed on GitHub. GitPlan is using the day each was closed as the day the work finished.",
+    provisionalAction: " Correct any date that is wrong, then save.",
   },
 };
 
 export function TaskDetails({
-  headingRef,
   task,
   language,
   store,
@@ -88,285 +104,292 @@ export function TaskDetails({
   progress,
   summary,
   editable,
+  disabled,
+  blocked,
   canTrackProgress,
   canWriteActualFinish,
   today,
   onEdit,
-  onClose,
+  onAbandon,
+  children,
 }: {
-  headingRef: RefObject<HTMLHeadingElement | null>;
   task: Task;
   language: Language;
   store: PlanStore;
   start?: string;
   progress?: number;
   summary: boolean;
+  /** Whether the viewer may edit this plan at all. */
   editable: boolean;
+  /** Whether editing is on hold, for example while changes are applied. */
+  disabled: boolean;
+  /** Why an edit was refused while editing is on hold. */
+  blocked: string;
   canTrackProgress: boolean;
   canWriteActualFinish: boolean;
   today: string;
   onEdit: (patch: Partial<Task>) => boolean;
-  onClose: () => void;
+  onAbandon: (label: string) => void;
+  /** The schedule and the predecessors, shown after the progress. */
+  children: ReactNode;
 }) {
   const text = trackingMessages[language];
-  const [percent, setPercent] = useState(String(task.progress ?? 0));
   const [finish, setFinish] = useState(task.actualFinish ?? today);
-  const [assignees, setAssignees] = useState(
-    (task.assignees ?? []).map(({ login }) => login).join(", "),
-  );
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string>();
   const status = task.status ?? "open";
+  const edit = (patch: Partial<Task>) => (onEdit(patch) ? undefined : blocked);
+  const field = { readOnly: disabled, onAbandon };
 
-  async function saveAssignees() {
-    if (!store.findAssignees || pending || !editable) return;
-    setError(undefined);
+  async function saveAssignees(value: string) {
+    if (!store.findAssignees) return undefined;
     const wanted = [
       ...new Set(
-        assignees
+        value
           .split(/[\s,、]+/)
           .filter(Boolean)
           .map((login) => login.replace(/^@/, "").toLowerCase()),
       ),
     ];
-    if (wanted.length > 10 || wanted.includes("")) {
-      setError(text.unknownAssignee);
-      return;
-    }
-    const existing = task.assignees ?? [];
-    const keep = existing.filter(({ login }) =>
+    if (wanted.length > 10 || wanted.includes("")) return text.unknownAssignee;
+    const keep = (task.assignees ?? []).filter(({ login }) =>
       wanted.includes(login.toLowerCase()),
     );
     const lookup = wanted.filter(
       (login) => !keep.some((user) => user.login.toLowerCase() === login),
     );
-    setPending(true);
     try {
       const found = lookup.length
         ? await store.findAssignees(task.repository, lookup)
         : [];
-      if (found.length !== lookup.length) {
-        setError(text.unknownAssignee);
-        return;
-      }
+      if (found.length !== lookup.length) return text.unknownAssignee;
       const users = [...keep, ...found].sort((a, b) =>
         a.id.localeCompare(b.id),
       );
-      onEdit({ assignees: users.length ? users : undefined });
+      return edit({ assignees: users.length ? users : undefined });
     } catch {
-      setError(text.assigneeError);
-    } finally {
-      setPending(false);
+      return text.assigneeError;
     }
   }
 
+  function saveProgress(value: string) {
+    const patch = progressEdit(task, start, value);
+    return patch ? edit(patch) : text.invalidProgress;
+  }
+
+  function complete(actualFinish: string) {
+    if (!actualFinish || (start && actualFinish < start))
+      return text.invalidFinish;
+    return edit({
+      status: "completed",
+      actualFinish,
+      start: start ?? task.start,
+    });
+  }
+
+  const canComplete = editable && !summary && canWriteActualFinish;
   return (
-    <section className="wbs-panel task-details" aria-label={text.details}>
-      <div className="wbs-actions">
-        <h3 ref={headingRef} tabIndex={-1}>
-          {task.title}
-        </h3>
-        <button type="button" onClick={onClose}>
-          {text.close}
-        </button>
-      </div>
-      <p>
-        {text[status]}
-        {progress === undefined ? "" : ` · ${progress}%`}
-      </p>
-      <dl>
-        <dt>{text.plannedFinish}</dt>
-        <dd>{task.finish ?? "—"}</dd>
-        <dt>{text.actualFinish}</dt>
-        <dd>{status === "completed" ? (task.actualFinish ?? "—") : "—"}</dd>
-        <dt>{text.description}</dt>
-        <dd className="issue-description">
-          {task.description || text.noDescription}
-        </dd>
-        <dt>{text.assignees}</dt>
-        <dd>
-          {task.assignees?.map(({ login }) => `@${login}`).join(", ") || "—"}
-        </dd>
-      </dl>
-      {editable && store.findAssignees && (
-        <form
-          className="wbs-actions"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void saveAssignees();
-          }}
-        >
-          <label>
-            {text.assignees}
-            <input
-              value={assignees}
-              placeholder={text.assigneeHint}
-              disabled={pending}
-              onChange={(event) => setAssignees(event.currentTarget.value)}
+    <div className="task-details">
+      <section className="detail-section" aria-label={text.progress}>
+        <p>
+          <strong>{text[status]}</strong>
+          {progress === undefined ? "" : ` · ${progress}%`}
+        </p>
+        {editable && !summary && status === "open" && canTrackProgress && (
+          <FieldInput
+            {...field}
+            type="number"
+            name="progress"
+            min="0"
+            max="100"
+            label={text.progressLabel}
+            value={String(task.progress ?? 0)}
+            invalid={text.invalidProgress}
+            onSave={saveProgress}
+          />
+        )}
+        {status === "completed" &&
+          (canComplete ? (
+            <FieldInput
+              {...field}
+              type="date"
+              name="actualFinish"
+              min={start}
+              label={text.actualFinish}
+              value={task.actualFinish ?? ""}
+              invalid={text.invalidFinish}
+              onSave={complete}
             />
-          </label>
-          <button type="submit" disabled={pending}>
-            {text.saveAssignees}
-          </button>
-          {error && <p role="alert">{error}</p>}
-        </form>
-      )}
-      {editable && !summary && status === "open" && canTrackProgress && (
-        <form
-          className="wbs-actions"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const progress = Number(percent);
-            onEdit({
-              progress,
-              ...(progress >= 1
-                ? {
-                    start:
-                      (task.progress ?? 0) >= 1
-                        ? (task.start ?? start)
-                        : (start ?? task.start),
-                  }
-                : {}),
-            });
-          }}
-        >
-          <label>
-            {text.progress}
-            <input
-              type="number"
-              min="0"
-              max="100"
-              step="any"
-              required
-              value={percent}
-              onChange={(event) => setPercent(event.currentTarget.value)}
-            />
-          </label>
-          <button type="submit">{text.saveProgress}</button>
-        </form>
-      )}
-      {editable &&
-        !summary &&
-        canWriteActualFinish &&
-        status !== "cancelled" && (
+          ) : (
+            <p className="detail-field">
+              <span>{text.actualFinish}</span>
+              <span>{task.actualFinish ?? "—"}</span>
+            </p>
+          ))}
+        {canComplete && status === "open" && (
           <form
-            className="wbs-actions"
+            className="complete-form"
             onSubmit={(event) => {
               event.preventDefault();
-              if (!finish || (start && finish < start)) return;
-              onEdit({
-                status: "completed",
-                actualFinish: finish,
-                start: start ?? task.start,
-              });
+              if (!disabled) complete(finish);
             }}
           >
             <label>
               {text.actualFinish}
               <input
                 type="date"
+                name="actualFinish"
                 min={start}
                 required
                 value={finish}
                 onChange={(event) => setFinish(event.currentTarget.value)}
               />
             </label>
-            <button type="submit">
-              {status === "open" ? text.complete : text.save}
+            <button type="submit" disabled={disabled}>
+              {text.complete}
             </button>
           </form>
         )}
-      {editable && status !== "open" && (
-        <button
-          type="button"
-          onClick={() => onEdit({ status: undefined, actualFinish: undefined })}
-        >
-          {text.reopen}
-        </button>
-      )}
-    </section>
+        {editable && status !== "open" && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() =>
+              onEdit({ status: undefined, actualFinish: undefined })
+            }
+          >
+            {text.reopen}
+          </button>
+        )}
+      </section>
+      {children}
+      <section className="detail-section" aria-label={text.assignees}>
+        {editable && store.findAssignees ? (
+          <FieldInput
+            {...field}
+            name="assignees"
+            label={text.assignees}
+            placeholder={text.assigneeHint}
+            value={(task.assignees ?? []).map(({ login }) => login).join(", ")}
+            invalid={text.unknownAssignee}
+            onSave={saveAssignees}
+          />
+        ) : (
+          <p className="detail-field">
+            <span>{text.assignees}</span>
+            {task.assignees?.map(({ login }) => `@${login}`).join(", ") || "—"}
+          </p>
+        )}
+      </section>
+      <section className="detail-section" aria-label={text.description}>
+        <h3>{text.description}</h3>
+        <p className="issue-description">
+          {task.description || text.noDescription}
+        </p>
+      </section>
+    </div>
   );
 }
 
+/** Lists each task once, with what is wrong and what to do about it. */
 export function ScheduleIssues({
   language,
   problems,
-  tasks,
+  rows,
   canConfirm,
   onSelect,
   onConfirm,
 }: {
   language: Language;
   problems: ScheduleProblem[];
-  tasks: ReadonlyMap<string, Task>;
+  rows: readonly TaskRow[];
   canConfirm: boolean;
   onSelect: (id: string) => void;
   onConfirm: (dates: ReadonlyMap<string, string>) => void;
 }) {
   const text = trackingMessages[language];
+  const known = new Map(rows.map((row) => [row.task.id, row]));
+  const title = (id: string) => known.get(id)?.task.title ?? id;
   const provisional = problems.filter(
     (problem) => problem.kind === "provisional",
   );
-  const taskTitle = (id: string) => tasks.get(id)?.title ?? id;
+  const messages = new Map<string, string[]>();
+  for (const problem of problems) {
+    if (problem.kind === "provisional") continue;
+    const message =
+      problem.kind === "cycle"
+        ? text.cycle(problem.path.map(title).join(" → "))
+        : problem.kind === "dependency"
+          ? text.dependency(title(problem.from), problem.days)
+          : text[problem.kind](problem.days);
+    messages.set(problem.id, [...(messages.get(problem.id) ?? []), message]);
+  }
+  const taskButton = (id: string, details: string[] = []) => (
+    <button type="button" title={text.openTask} onClick={() => onSelect(id)}>
+      <span>
+        <span className="secondary">{known.get(id)?.wbs}</span>{" "}
+        <strong>{title(id)}</strong>
+        {details.map((message) => (
+          <small key={message}>{message}</small>
+        ))}
+      </span>
+      <Icon name="next" />
+    </button>
+  );
   return (
-    <details className="wbs-panel schedule-issues">
-      <summary>
-        {text.problems} ({problems.length})
-      </summary>
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          const input = new FormData(event.currentTarget);
-          const dates = new Map(
-            provisional.map(({ id }) => [id, String(input.get(id) ?? "")]),
-          );
-          onConfirm(dates);
-        }}
-      >
-        <ul>
-          {problems.map((problem) => {
-            const { id, kind } = problem;
-            const title = taskTitle(id);
-            const message =
-              kind === "cycle"
-                ? problem.path.map(taskTitle).join(" → ")
-                : kind === "dependency"
-                  ? text.dependency(taskTitle(problem.from), problem.days)
-                  : kind === "provisional"
-                    ? text.provisional
-                    : text[kind](problem.days);
-            return (
-              <li
-                key={`${id}:${kind}:${kind === "dependency" ? problem.from : kind === "cycle" ? problem.path.join("/") : ""}`}
-              >
-                <button type="button" onClick={() => onSelect(id)}>
-                  {title}
-                </button>{" "}
-                {message}
-                {kind === "provisional" &&
-                  (canConfirm ? (
-                    <label>
-                      {text.actualFinish}
-                      <input
-                        name={id}
-                        type="date"
-                        min={tasks.get(id)?.start}
-                        required
-                        key={problem.date}
-                        defaultValue={problem.date}
-                      />
-                    </label>
-                  ) : (
-                    <time dateTime={problem.date}>{problem.date}</time>
-                  ))}
-              </li>
+    <div className="schedule-issues">
+      {messages.size > 0 && (
+        <section aria-label={text.problems}>
+          <h2>{text.problems}</h2>
+          <ul>
+            {[...messages].map(([id, details]) => (
+              <li key={id}>{taskButton(id, details)}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {provisional.length > 0 && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            const input = new FormData(event.currentTarget);
+            onConfirm(
+              new Map(
+                provisional.map(({ id }) => [id, String(input.get(id) ?? "")]),
+              ),
             );
-          })}
-        </ul>
-        {canConfirm && provisional.length > 0 && (
-          <button type="submit">{text.confirmFinishes}</button>
-        )}
-      </form>
-    </details>
+          }}
+        >
+          <h2>{text.provisionalTitle}</h2>
+          <p>
+            {text.provisional}
+            {canConfirm && text.provisionalAction}
+          </p>
+          <ul>
+            {provisional.map(({ id, date }) => (
+              <li key={id}>
+                {taskButton(id)}
+                {canConfirm ? (
+                  <input
+                    name={id}
+                    type="date"
+                    aria-label={`${text.actualFinish} · ${title(id)}`}
+                    min={known.get(id)?.task.start}
+                    required
+                    key={date}
+                    defaultValue={date}
+                  />
+                ) : (
+                  <time dateTime={date}>{date}</time>
+                )}
+              </li>
+            ))}
+          </ul>
+          {canConfirm && (
+            <button type="submit" className="primary">
+              {text.confirmFinishes}
+            </button>
+          )}
+        </form>
+      )}
+    </div>
   );
 }
