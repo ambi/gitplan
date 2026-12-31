@@ -1,6 +1,7 @@
 import { dateOf, dayNumber } from "./dates";
-import type { TaskRow } from "./plan";
+import type { PlanSettings, TaskRow } from "./plan";
 import { taskDependencies } from "./schedule";
+import { workCalendar } from "./work-calendar";
 
 export function localToday(now: Date) {
   return dayNumber(
@@ -72,4 +73,32 @@ export function ticks(from: number, to: number, scale: Scale) {
     day = next;
   }
   return dates;
+}
+
+const ordinaryWeek: PlanSettings["calendar"] = {
+  weekdays: [1, 2, 3, 4, 5],
+  holidays: [],
+  workingDays: [],
+};
+
+/** Runs of days off. Holidays are kept apart from the weekly days off. */
+export function offDays(
+  from: number,
+  to: number,
+  calendar: PlanSettings["calendar"] = ordinaryWeek,
+) {
+  const work = workCalendar(calendar);
+  const holidays = new Set(
+    [...calendar.holidays, ...(calendar.companyHolidays ?? [])].map(dayNumber),
+  );
+  const runs: { day: number; length: number; holiday: boolean }[] = [];
+  for (let day = from; day < to; day++) {
+    if (work.count(day, day)) continue;
+    const holiday = holidays.has(day);
+    const last = runs.at(-1);
+    if (last?.holiday === holiday && last.day + last.length === day)
+      last.length++;
+    else runs.push({ day, length: 1, holiday });
+  }
+  return runs;
 }

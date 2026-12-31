@@ -6,7 +6,7 @@ import { wbsMessages } from "./wbs-messages";
 
 type Props = { wbs: ReturnType<typeof useWbs>; language: Language };
 
-function problemText(
+export function problemText(
   error: NonNullable<Props["wbs"]["problem"]>,
   language: Language,
 ) {
@@ -15,117 +15,92 @@ function problemText(
     : wbsMessages[language][error];
 }
 
-export function ApplyProblem({ wbs, language }: Props) {
-  if (!wbs.problem) return null;
-  return (
-    <p className="notice error" role="alert">
-      {problemText(wbs.problem, language)}{" "}
-      {wbs.rateBlocked &&
-        messages[language].retryAfter(
-          new Intl.DateTimeFormat(language, {
-            dateStyle: "medium",
-            timeStyle: "medium",
-          }).format(wbs.rateUntil),
-        )}
-    </p>
-  );
+/** The reason applying stopped, with the time to retry if GitHub gave one. */
+export function applyProblem({ wbs, language }: Props) {
+  if (!wbs.problem) return undefined;
+  const reason = problemText(wbs.problem, language);
+  if (!wbs.rateBlocked) return reason;
+  const retry = new Intl.DateTimeFormat(language, {
+    dateStyle: "medium",
+    timeStyle: "medium",
+  }).format(wbs.rateUntil);
+  return `${reason} ${messages[language].retryAfter(retry)}`;
 }
 
-export function WbsPanel({ wbs, language }: Props) {
+export function Conflicts({ wbs, language }: Props) {
   const text = wbsMessages[language];
   const schedule = scheduleMessages[language];
   return (
-    <>
-      {!wbs.reviewing && !wbs.discard && (
-        <ApplyProblem wbs={wbs} language={language} />
-      )}
-      {wbs.syncProblem && (
-        <p className="notice" role="status">
-          {text.sync} {problemText(wbs.syncProblem, language)}
-        </p>
-      )}
-      {wbs.draft.conflicts.length > 0 && (
-        <section className="wbs-panel" aria-labelledby="wbs-conflicts">
-          <h3 id="wbs-conflicts">{text.conflicts}</h3>
-          <ul>
-            {wbs.draft.conflicts.map((conflict) => (
-              <li key={conflict.key}>
+    <div className="conflicts">
+      <ul className="conflict-list">
+        {wbs.draft.conflicts.map((conflict) => (
+          <li key={conflict.key} className="conflict">
+            <p>
+              {conflict.title || text.root} · {text.conflict[conflict.kind]}
+            </p>
+            {conflict.kind === "automaticDates" ? (
+              <>
                 <p>
-                  {conflict.title || text.root} · {text.conflict[conflict.kind]}
+                  {schedule.externalDates} {conflict.remote}
                 </p>
-                {conflict.kind === "automaticDates" ? (
-                  <>
-                    <p>
-                      {schedule.externalDates} {conflict.remote}
-                    </p>
-                    <div className="wbs-actions">
-                      <button
-                        type="button"
-                        disabled={wbs.applying || !conflict.remote}
-                        onClick={() =>
-                          wbs.chooseAutomaticDates(conflict, "fixed")
-                        }
-                      >
-                        {schedule.fixed}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={wbs.applying}
-                        onClick={() =>
-                          wbs.chooseAutomaticDates(conflict, "manual")
-                        }
-                      >
-                        {schedule.keepManual}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={wbs.applying}
-                        onClick={() =>
-                          wbs.chooseAutomaticDates(conflict, "recalculate")
-                        }
-                      >
-                        {schedule.recalculate}
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <div className="wbs-actions">
-                    <button
-                      type="button"
-                      disabled={wbs.applying}
-                      onClick={() => wbs.choose(conflict, true)}
-                    >
-                      {text.keepLocal} ·{" "}
-                      {conflict.local ||
-                        (conflict.kind === "presence"
-                          ? text.absent
-                          : text.root)}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={wbs.applying}
-                      onClick={() => wbs.choose(conflict, false)}
-                    >
-                      {text.keepRemote} ·{" "}
-                      {conflict.remote ||
-                        (conflict.kind === "presence"
-                          ? text.absent
-                          : text.root)}
-                    </button>
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
-          <button
-            type="button"
-            disabled={wbs.applying || !wbs.editable}
-            onClick={() => wbs.confirmDiscard(true)}
-          >
-            {text.discard}
-          </button>
-        </section>
-      )}
-    </>
+                <div className="wbs-actions">
+                  <button
+                    type="button"
+                    disabled={wbs.applying || !conflict.remote}
+                    onClick={() => wbs.chooseAutomaticDates(conflict, "fixed")}
+                  >
+                    {schedule.fixed}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={wbs.applying}
+                    onClick={() => wbs.chooseAutomaticDates(conflict, "manual")}
+                  >
+                    {schedule.keepManual}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={wbs.applying}
+                    onClick={() =>
+                      wbs.chooseAutomaticDates(conflict, "recalculate")
+                    }
+                  >
+                    {schedule.recalculate}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="wbs-actions">
+                <button
+                  type="button"
+                  disabled={wbs.applying}
+                  onClick={() => wbs.choose(conflict, true)}
+                >
+                  {text.keepLocal} ·{" "}
+                  {conflict.local ||
+                    (conflict.kind === "presence" ? text.absent : text.root)}
+                </button>
+                <button
+                  type="button"
+                  disabled={wbs.applying}
+                  onClick={() => wbs.choose(conflict, false)}
+                >
+                  {text.keepRemote} ·{" "}
+                  {conflict.remote ||
+                    (conflict.kind === "presence" ? text.absent : text.root)}
+                </button>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        disabled={wbs.applying || !wbs.editable}
+        onClick={() => wbs.confirmDiscard(true)}
+      >
+        {text.discard}
+      </button>
+    </div>
   );
 }

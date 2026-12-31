@@ -1,3 +1,4 @@
+import type { DateStyle } from "./dates";
 import type { Task } from "./plan";
 import {
   sameValue,
@@ -6,6 +7,7 @@ import {
   withProperty,
 } from "./schedule-fields";
 import { taskMode } from "./schedule";
+import type { Scale } from "./timeline";
 import type { Step } from "./wbs-apply";
 
 export type Edit =
@@ -202,10 +204,18 @@ type Creation = { repository: string };
 
 export type ApplyMode = "manual" | "automatic";
 
-export type ColumnLayout = { order: string[]; hidden: string[] };
+export type ColumnLayout = {
+  order: string[];
+  hidden: string[];
+  /** In pixels. The other columns fit their content. */
+  taskWidth?: number;
+  dateStyle?: DateStyle;
+};
 
 export type Draft = {
   columnLayout?: ColumnLayout;
+  /** The last chosen unit of the Gantt chart. */
+  scale?: Scale;
   applyMode?: ApplyMode;
   base: Task[];
   tasks: Task[];
@@ -233,6 +243,7 @@ export function discardDraft(draft: Draft): Draft {
     ...newDraft(draft.base),
     applyMode: draft.applyMode,
     columnLayout: draft.columnLayout,
+    scale: draft.scale,
     // This choice is about dates changed in GitHub, not about a local edit.
     conflicts: draft.conflicts.filter(({ kind }) => kind === "automaticDates"),
   };

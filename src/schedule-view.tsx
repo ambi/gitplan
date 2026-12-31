@@ -1,28 +1,29 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { dayNumber, isDate } from "./dates";
+import { useEffect, useId, useState } from "react";
+import { isDate } from "./dates";
+import { FieldInput } from "./field-input";
 import { settingsLocation } from "./github";
-import { japaneseHolidays, japaneseHolidayYears } from "./japanese-holidays";
+import { DateList } from "./date-list";
+import { japaneseHolidaysFrom, lastHolidayYear } from "./japanese-holidays";
+import { HelpButton, type HelpTopic } from "./help-button";
 import type { Language } from "./messages";
-import type { Dependency, Plan, PlanSettings, Task } from "./plan";
+import { manualDates } from "./manual-dates";
+import type { Plan, PlanSettings, Task } from "./plan";
 import { taskMode } from "./schedule";
-import { constraintProperties, dependencyTypes } from "./schedule-fields";
-import { workCalendar } from "./work-calendar";
+import { constraintProperties } from "./schedule-fields";
 
 export const scheduleMessages = {
   ja: {
-    settings: "計画の設定",
-    settingsScope:
-      "計画全体の設定です。保存すると、この Project を GitPlan で開く全員に適用されます。",
+    settings: "プランの設定",
     calendar: "稼働カレンダー",
-    anchor: "計画の開始日",
-    finishAnchor: "計画の終了日",
+    anchor: "プランの開始日",
+    finishAnchor: "プランの終了日",
     direction: "計算の方向",
     fromStart: "開始日から計算",
     fromStartEffect:
-      "計画の開始日を入力します。自動タスクを、開始日から順に配置します。",
+      "プランの開始日を入力します。自動タスクを、開始日から順に配置します。",
     fromFinish: "終了日から逆算",
     fromFinishEffect:
-      "計画の終了日を入力します。終了日に間に合う最も遅い開始日を求め、そこから自動タスクを配置します。",
+      "プランの終了日を入力します。終了日に間に合う最も遅い開始日を求め、そこから自動タスクを配置します。",
     emptyAnchor: "日付が空の場合、自動タスクの日程は計算しません。",
     asap: "できるだけ早く",
     alap: "できるだけ遅く",
@@ -38,34 +39,23 @@ export const scheduleMessages = {
     },
     deadline: "期限",
     anchorRequired:
-      "自動タスクの日程を計算するには、「計画の設定」で計画の開始日か終了日を入力してください。",
+      "自動タスクの日程を計算するには、「プランの設定」でプランの開始日か終了日を入力してください。",
     weekdays: "週の稼働曜日",
     days: ["月", "火", "水", "木", "金", "土", "日"],
     holidays: "祝日",
     company: "会社の休日",
     workdays: "休日の出勤日",
-    datesHint:
-      "日付を YYYY-MM-DD で入力してください。改行またはカンマで区切れます。",
-    year: "年",
-    import: "日本の祝日を追加",
-    preview: "日程をプレビュー",
-    saveSection: "プレビューと保存",
-    saveTarget: "保存先",
-    saveContents:
-      "計算の方向と日付、稼働カレンダーを保存します。タスクの日付は保存しません。計算した日付が GitHub の値と異なるタスクは、未反映の変更として残ります。",
-    previewHint:
-      "保存する前に、下の表とガントチャートで日程をプレビューしてください。",
-    previewing:
-      "プレビュー中です。下の表とガントチャートで日程を確認してください。GitHub にはまだ保存していません。",
+    import: (year: number) => `日本の祝日を追加（${year} 年まで）`,
+    preview: "プレビュー",
+    settingsFile: "設定ファイル",
+    previewFirst: "先にプレビューしてください",
+    previewing: "プレビュー中です。GitHub にはまだ保存していません。",
     saveCalendar: "設定を GitHub に保存",
     savingCalendar: "GitHub に保存中…",
     cancel: "キャンセル",
     invalidDates: "日付を確認してください。",
-    predecessor: "先行",
-    dependencyHint:
-      "例: 3FS+2d は、WBS 3 が終わって 2 稼働日空けてから開始します。複数はカンマで区切ります。種類の一覧は「操作キー」にあります。",
-    invalidDependency:
-      "先行欄の WBS 番号、種類、ラグを確認してください。同じタスクを重複して指定できません。",
+    notAdded: "入力中の日付を追加するか、消してください。",
+    predecessor: "先行タスク",
     dependencyLimit:
       "一つのタスクに設定できる先行タスクは 50 件、種類とラグの記述は 1,024 バイトまでです。",
     invalidRemote:
@@ -76,23 +66,14 @@ export const scheduleMessages = {
     duration: "期間（稼働日）",
     mode: "日程の計算",
     manual: "手動",
-    modeEffects: [
-      [
-        "できるだけ早く・できるだけ遅く",
-        "先行タスク、期間、稼働日から日程を自動で計算します。先行タスクが動くと、このタスクも動きます。",
-      ],
-      [
-        "日付の固定",
-        "自動計算のまま、開始日か終了日だけを指定した日に固定します。先行タスクが遅れても動きません。",
-      ],
-      [
-        "手動",
-        "入力した開始日と終了日をそのまま使います。先行タスクが動いても変わらず、依存に合わなければ警告します。",
-      ],
-    ],
     start: "開始予定日",
     finish: "終了予定日",
-    save: "日程を更新",
+    schedule: "日程",
+    dates: (start: string, finish: string) => `${start} 〜 ${finish}`,
+    dateConstraints: "日付の制約",
+    invalidDate: "日付を確認してください。",
+    invalidDuration: "期間は 0 以上の整数で入力してください。",
+    invalidRange: "開始日は終了日以前にしてください。",
     externalDates: "GitHub で自動タスクの日付が変更されました。",
     fixed: "GitHub の日付に固定",
     keepManual: "手動に切り替える",
@@ -105,8 +86,6 @@ export const scheduleMessages = {
   },
   en: {
     settings: "Plan settings",
-    settingsScope:
-      "These settings cover the whole plan. Once saved, they apply to everyone who opens this project in GitPlan.",
     calendar: "Work calendar",
     anchor: "Plan start date",
     finishAnchor: "Plan finish date",
@@ -138,27 +117,17 @@ export const scheduleMessages = {
     holidays: "Public holidays",
     company: "Company holidays",
     workdays: "Working day exceptions",
-    datesHint: "Enter dates as YYYY-MM-DD, separated by commas or new lines.",
-    year: "Year",
-    import: "Add Japanese holidays",
-    preview: "Preview schedule",
-    saveSection: "Preview and save",
-    saveTarget: "Saves to",
-    saveContents:
-      "This saves the scheduling direction, its date, and the work calendar. It does not save task dates. Tasks whose calculated dates differ from GitHub stay as pending changes.",
-    previewHint:
-      "Before saving, preview the schedule in the table and Gantt chart below.",
-    previewing:
-      "Previewing. Check the schedule in the table and Gantt chart below. Nothing has been saved to GitHub yet.",
+    import: (year: number) => `Add Japanese holidays (through ${year})`,
+    preview: "Preview",
+    settingsFile: "Settings file",
+    previewFirst: "Preview first",
+    previewing: "Previewing. Nothing has been saved to GitHub yet.",
     saveCalendar: "Save settings to GitHub",
     savingCalendar: "Saving to GitHub…",
     cancel: "Cancel",
     invalidDates: "Check the dates you entered.",
+    notAdded: "Add or clear the dates you entered.",
     predecessor: "Predecessors",
-    dependencyHint:
-      "Example: 3FS+2d starts 2 workdays after WBS 3 finishes. Separate entries with commas. Keyboard shortcuts lists the types.",
-    invalidDependency:
-      "Check each WBS number, type, and lag. Enter each predecessor only once.",
     dependencyLimit:
       "A task can have up to 50 predecessors and 1,024 bytes of dependency types and lags.",
     invalidRemote:
@@ -169,23 +138,14 @@ export const scheduleMessages = {
     duration: "Duration (workdays)",
     mode: "Scheduling",
     manual: "Manual",
-    modeEffects: [
-      [
-        "As early / as late as possible",
-        "Dates are calculated from predecessors, duration, and working days. The task moves when a predecessor moves.",
-      ],
-      [
-        "Fixed date",
-        "Still automatic, but the start or finish stays on the date you choose, even if a predecessor is late.",
-      ],
-      [
-        "Manual",
-        "Uses the start and finish you enter. They never move, and a warning appears if they conflict with a dependency.",
-      ],
-    ],
     start: "Planned start",
     finish: "Planned finish",
-    save: "Update schedule",
+    schedule: "Schedule",
+    dates: (start: string, finish: string) => `${start} – ${finish}`,
+    dateConstraints: "Date constraints",
+    invalidDate: "Check the date.",
+    invalidDuration: "Enter a whole number of 0 or more.",
+    invalidRange: "The start must not be after the finish.",
     externalDates: "The dates of this automatic task changed in GitHub.",
     fixed: "Fix to GitHub dates",
     keepManual: "Switch to manual",
@@ -202,28 +162,31 @@ type Calendar = PlanSettings["calendar"];
 type Anchor = PlanSettings["anchor"];
 type CalendarPreview = { calendar: Calendar; anchor: Anchor };
 
-function dateList(text: string) {
-  return [...new Set(text.split(/[\s,、]+/).filter(Boolean))].sort();
-}
-
 export function CalendarEditor({
   plan,
   language,
   id,
+  readOnly,
   disabled,
   saving,
   onPreview,
   onSave,
+  onDirty,
   onClose,
 }: {
   plan: Plan;
   language: Language;
   id: string;
+  /** Shows the settings to people who cannot change them. */
+  readOnly: boolean;
   disabled: boolean;
   saving: boolean;
   onPreview: (value?: CalendarPreview) => void;
   onSave: (value: CalendarPreview, original: Plan) => Promise<boolean>;
-  onClose: () => void;
+  /** Tells whether the form differs from the saved settings. */
+  onDirty: (dirty: boolean) => void;
+  /** Receives whether the settings were saved. */
+  onClose: (saved: boolean) => void;
 }) {
   const labels = scheduleMessages[language];
   const [original] = useState(plan);
@@ -240,69 +203,60 @@ export function CalendarEditor({
   const anchor = anchors[direction];
   const file = settingsLocation(original);
   const [weekdays, setWeekdays] = useState(initial?.calendar.weekdays ?? []);
-  const [holidays, setHolidays] = useState(
-    initial?.calendar.holidays.join("\n") ?? "",
-  );
-  const [company, setCompany] = useState(
-    initial?.calendar.companyHolidays?.join("\n") ?? "",
-  );
-  const [workdays, setWorkdays] = useState(
-    initial?.calendar.workingDays.join("\n") ?? "",
-  );
-  const [year, setYear] = useState(new Date().getFullYear());
-  const [invalid, setInvalid] = useState(false);
+  const [exceptions, setExceptions] = useState({
+    holidays: initial?.calendar.holidays ?? [],
+    companyHolidays: initial?.calendar.companyHolidays ?? [],
+    workingDays: initial?.calendar.workingDays ?? [],
+  });
+  const [problem, setProblem] = useState<string>();
   const [preview, setPreview] = useState<CalendarPreview>();
-  const calendarDates = [
-    {
-      id: "holiday",
-      label: labels.holidays,
-      value: holidays,
-      update: setHolidays,
-    },
-    {
-      id: "company-holiday",
-      label: labels.company,
-      value: company,
-      update: setCompany,
-    },
-    {
-      id: "working-day",
-      label: labels.workdays,
-      value: workdays,
-      update: setWorkdays,
-    },
-  ];
+  const input = JSON.stringify([
+    direction,
+    anchor,
+    [...weekdays].sort(),
+    exceptions,
+  ]);
+  const [saved] = useState(input);
+  const dirty = input !== saved;
+  useEffect(() => onDirty(dirty), [onDirty, dirty]);
+  function changeDates(kind: keyof typeof exceptions, dates: string[]) {
+    setExceptions({ ...exceptions, [kind]: dates });
+    resetPreview();
+  }
+  // Holidays before the plan starts change nothing.
+  const firstYear = Math.min(
+    new Date().getFullYear(),
+    ...[...original.tasks.values()].flatMap(({ start }) =>
+      start ? [Number(start.slice(0, 4))] : [],
+    ),
+  );
+  const missingHolidays = japaneseHolidaysFrom(firstYear).filter(
+    (date) => !exceptions.holidays.includes(date),
+  );
 
   function resetPreview() {
     setPreview(undefined);
     onPreview(undefined);
-    setInvalid(false);
+    setProblem(undefined);
   }
 
   return (
     <form
       id={id}
-      className="wbs-panel schedule-editor"
+      className="schedule-editor"
       aria-label={labels.settings}
       onSubmit={(event) => {
         event.preventDefault();
-        const calendar = {
-          weekdays: [...weekdays].sort(),
-          holidays: dateList(holidays),
-          companyHolidays: dateList(company),
-          workingDays: dateList(workdays),
-        };
-        if (
-          (anchor && !isDate(anchor)) ||
-          [
-            ...calendar.holidays,
-            ...calendar.companyHolidays,
-            ...calendar.workingDays,
-          ].some((date) => !isDate(date))
-        ) {
-          setInvalid(true);
+        const pending = [
+          ...event.currentTarget.querySelectorAll<HTMLTextAreaElement>(
+            ".date-add textarea",
+          ),
+        ].some(({ value }) => value.trim());
+        if (pending || (anchor && !isDate(anchor))) {
+          setProblem(pending ? labels.notAdded : labels.invalidDates);
           return;
         }
+        const calendar = { weekdays: [...weekdays].sort(), ...exceptions };
         const value: CalendarPreview = {
           calendar,
           anchor: {
@@ -314,8 +268,7 @@ export function CalendarEditor({
         onPreview(value);
       }}
     >
-      <p className="settings-note">{labels.settingsScope}</p>
-      <fieldset disabled={disabled}>
+      <fieldset disabled={disabled || readOnly}>
         <legend>{labels.direction}</legend>
         <div className="schedule-directions">
           {(
@@ -360,7 +313,7 @@ export function CalendarEditor({
           <p className="secondary settings-note">{labels.emptyAnchor}</p>
         )}
       </fieldset>
-      <fieldset disabled={disabled}>
+      <fieldset disabled={disabled || readOnly}>
         <legend>{labels.calendar}</legend>
         <fieldset className="weekdays">
           <legend>{labels.weekdays}</legend>
@@ -382,97 +335,99 @@ export function CalendarEditor({
             </label>
           ))}
         </fieldset>
-        <div className="wbs-actions">
-          <label>
-            {labels.year}
-            <select
-              name="holidayYear"
-              value={year}
-              onChange={(event) => setYear(Number(event.currentTarget.value))}
-            >
-              {!japaneseHolidayYears.includes(year) && <option>{year}</option>}
-              {japaneseHolidayYears.map((value) => (
-                <option key={value}>{value}</option>
-              ))}
-            </select>
-          </label>
+        <DateList
+          id="holidays"
+          label={labels.holidays}
+          dates={exceptions.holidays}
+          language={language}
+          onChange={(dates) => changeDates("holidays", dates)}
+        >
           <button
             type="button"
-            disabled={!japaneseHolidayYears.includes(year)}
-            onClick={() => {
-              setHolidays(
-                dateList([holidays, ...japaneseHolidays(year)].join("\n")).join(
-                  "\n",
-                ),
-              );
-              resetPreview();
-            }}
+            disabled={!missingHolidays.length}
+            onClick={() =>
+              changeDates(
+                "holidays",
+                [...exceptions.holidays, ...missingHolidays].sort(),
+              )
+            }
           >
-            {labels.import}
+            {labels.import(lastHolidayYear)}
           </button>
-        </div>
-        <p className="secondary settings-note">{labels.datesHint}</p>
-        <div className="calendar-exceptions">
-          {calendarDates.map(({ id, label, value, update }) => (
-            <label key={id}>
-              {label}
-              <textarea
-                name={id}
-                rows={4}
-                value={value}
-                onChange={(event) => {
-                  update(event.currentTarget.value);
-                  resetPreview();
-                }}
-              />
-            </label>
-          ))}
-        </div>
+        </DateList>
+        <DateList
+          id="companyHolidays"
+          label={labels.company}
+          dates={exceptions.companyHolidays}
+          language={language}
+          onChange={(dates) => changeDates("companyHolidays", dates)}
+        />
+        <DateList
+          id="workingDays"
+          label={labels.workdays}
+          dates={exceptions.workingDays}
+          language={language}
+          onChange={(dates) => changeDates("workingDays", dates)}
+        />
       </fieldset>
-      <fieldset>
-        <legend>{labels.saveSection}</legend>
+      <fieldset className="settings-save">
         {file && (
-          <p className="settings-note">
-            {labels.saveTarget}{" "}
+          <p className="settings-note settings-file">
+            {labels.settingsFile}{" "}
             <a href={file.url} target="_blank" rel="noreferrer">
               {file.repository}/{file.path}
             </a>
           </p>
         )}
-        <p className="secondary settings-note">{labels.saveContents}</p>
-        {invalid && (
+        {problem && (
           <p className="settings-note" role="alert">
-            {labels.invalidDates}
+            {problem}
           </p>
         )}
         <p className="settings-note" role="status">
-          {!saving && (preview ? labels.previewing : labels.previewHint)}
+          {!saving && preview && labels.previewing}
         </p>
-        <div className="wbs-actions">
-          <button type="submit" disabled={disabled}>
-            {labels.preview}
-          </button>
-          <button
-            type="button"
-            disabled={disabled || !preview}
-            onClick={() => {
-              if (preview)
-                void onSave(preview, original).then((saved) => {
-                  if (saved) onClose();
-                });
-            }}
-          >
-            {saving ? labels.savingCalendar : labels.saveCalendar}
-          </button>
-          <button type="button" disabled={disabled} onClick={onClose}>
-            {labels.cancel}
-          </button>
-        </div>
+        {!readOnly && (
+          <div className="wbs-actions">
+            <button type="submit" disabled={disabled}>
+              {labels.preview}
+            </button>
+            <button
+              type="button"
+              disabled={disabled || !preview}
+              title={preview ? undefined : labels.previewFirst}
+              onClick={() => {
+                if (preview)
+                  void onSave(preview, original).then((saved) => {
+                    if (saved) onClose(true);
+                  });
+              }}
+            >
+              {saving ? labels.savingCalendar : labels.saveCalendar}
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onClose(false)}
+            >
+              {labels.cancel}
+            </button>
+          </div>
+        )}
       </fieldset>
     </form>
   );
 }
 
+const bounds = [
+  constraintProperties["start>="],
+  constraintProperties["start<="],
+  constraintProperties["finish>="],
+  constraintProperties["finish<="],
+] as const;
+const longestDuration = 3_652_424;
+
+/** Each field is saved on its own, so undo restores one value at a time. */
 export function TaskScheduleEditor({
   task,
   start,
@@ -480,9 +435,12 @@ export function TaskScheduleEditor({
   calendar,
   language,
   disabled,
+  blocked,
   deadlineEditable,
   alapEditable,
   onEdit,
+  onAbandon,
+  onHelp,
 }: {
   task: Task;
   start?: string;
@@ -490,82 +448,109 @@ export function TaskScheduleEditor({
   calendar: Calendar;
   language: Language;
   disabled: boolean;
+  blocked: string;
   deadlineEditable: boolean;
   alapEditable: boolean;
-  onEdit: (patch: Partial<Task>) => void;
+  onEdit: (patch: Partial<Task>) => boolean;
+  onAbandon: (label: string) => void;
+  onHelp: (topic: HelpTopic) => void;
 }) {
   const labels = scheduleMessages[language];
-  const [mode, setMode] = useState(taskMode(task));
-  const [manualStart, setStart] = useState(start ?? "");
-  const [manualFinish, setFinish] = useState(finish ?? "");
-  const [duration, setDuration] = useState(String(task.duration ?? 1));
-  const [fixed, setFixed] = useState(
-    task.fixedStart ? "fixedStart" : task.fixedFinish ? "fixedFinish" : "",
+  const mode = taskMode(task);
+  const manual = mode === "manual";
+  const savedFixed: "" | "fixedStart" | "fixedFinish" = task.fixedStart
+    ? "fixedStart"
+    : task.fixedFinish
+      ? "fixedFinish"
+      : "";
+  // A newly chosen kind takes effect together with its date.
+  const [chosen, setChosen] = useState({ saved: savedFixed, kind: savedFixed });
+  if (chosen.saved !== savedFixed)
+    setChosen({ saved: savedFixed, kind: savedFixed });
+  const fixed = chosen.kind;
+  const modeId = useId();
+  const duration = task.duration ?? 1;
+  const edit = (patch: Partial<Task>) => (onEdit(patch) ? undefined : blocked);
+  const field = { readOnly: disabled, onAbandon, invalid: labels.invalidDate };
+
+  function changeMode(next: string) {
+    if (next !== "manual") {
+      onEdit({ mode: next === "alap" ? "alap" : "asap" });
+      return;
+    }
+    onEdit({
+      mode: "manual",
+      start,
+      finish,
+      ...(finish
+        ? manualDates({ start, duration }, { finish }, calendar)
+        : undefined),
+      fixedStart: undefined,
+      fixedFinish: undefined,
+      ...Object.fromEntries(bounds.map((key) => [key, undefined])),
+    });
+  }
+
+  function saveDuration(value: string) {
+    const days = Number(value);
+    if (
+      value === "" ||
+      !Number.isSafeInteger(days) ||
+      days < 0 ||
+      days > longestDuration
+    )
+      return labels.invalidDuration;
+    if (!manual) return edit({ duration: days });
+    const patch = manualDates(task, { duration: days }, calendar);
+    return patch ? edit(patch) : labels.invalidDuration;
+  }
+
+  function saveDate(
+    change: { start: string | undefined } | { finish: string | undefined },
+  ) {
+    const patch = manualDates(task, change, calendar);
+    return patch ? edit(patch) : labels.invalidRange;
+  }
+
+  const optional = (key: (typeof bounds)[number] | "deadline") => (
+    <FieldInput
+      key={key}
+      {...field}
+      type="date"
+      name={key}
+      label={key === "deadline" ? labels.deadline : labels.constraints[key]}
+      value={task[key] ?? ""}
+      onSave={(value) => edit({ [key]: value || undefined })}
+    />
   );
-  const [fixedDate, setFixedDate] = useState(
-    task.fixedStart ?? task.fixedFinish ?? "",
-  );
-  const [constraints, setConstraints] = useState(task);
-  const effects = useId();
-  const bounds = [
-    constraintProperties["start>="],
-    constraintProperties["start<="],
-    constraintProperties["finish>="],
-    constraintProperties["finish<="],
-  ] as const;
+
   return (
-    <form
-      className="wbs-actions task-schedule-editor"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const days = Number(duration);
-        const milestoneDate =
-          days === 0 ? manualStart || manualFinish : undefined;
-        const length =
-          mode === "manual" && manualStart && manualFinish && days !== 0
-            ? Math.max(
-                1,
-                workCalendar(calendar).count(
-                  dayNumber(manualStart),
-                  dayNumber(manualFinish),
-                ),
-              )
-            : days;
-        onEdit({
-          mode,
-          duration: length,
-          fixedStart:
-            mode !== "manual" && fixed === "fixedStart" ? fixedDate : undefined,
-          fixedFinish:
-            mode !== "manual" && fixed === "fixedFinish"
-              ? fixedDate
-              : undefined,
-          ...Object.fromEntries(
-            bounds.map((key) => [
-              key,
-              mode === "manual" ? undefined : constraints[key],
-            ]),
-          ),
-          ...(deadlineEditable ? { deadline: constraints.deadline } : {}),
-          ...(mode === "manual"
-            ? {
-                start: milestoneDate || manualStart || undefined,
-                finish: milestoneDate || manualFinish || undefined,
-              }
-            : {}),
-        });
-      }}
-    >
-      <label>
-        {labels.mode}
+    <div className="task-schedule-editor">
+      {!manual && start && finish && (
+        <p className="schedule-dates">{labels.dates(start, finish)}</p>
+      )}
+      <FieldInput
+        {...field}
+        type="number"
+        name="duration"
+        min="0"
+        max={String(longestDuration)}
+        label={labels.duration}
+        value={String(duration)}
+        invalid={labels.invalidDuration}
+        onSave={saveDuration}
+      />
+      <div className="detail-field">
+        <span className="field-name">
+          <label htmlFor={modeId}>{labels.mode}</label>
+          <HelpButton topic="schedule" language={language} onOpen={onHelp} />
+        </span>
         <select
+          id={modeId}
           name="schedulingMode"
-          aria-describedby={effects}
           disabled={disabled}
           value={mode}
-          onChange={(event) =>
-            setMode(event.currentTarget.value as Task["mode"] & string)
-          }
+          onChange={(event) => changeMode(event.currentTarget.value)}
         >
           <option value="asap">{labels.asap}</option>
           {(alapEditable || mode === "alap") && (
@@ -573,53 +558,47 @@ export function TaskScheduleEditor({
           )}
           <option value="manual">{labels.manual}</option>
         </select>
-      </label>
-      <label>
-        {labels.duration}
-        <input
-          type="number"
-          min="0"
-          step="1"
-          max="3652424"
-          required
-          value={duration}
-          disabled={disabled}
-          onChange={(event) => setDuration(event.currentTarget.value)}
-        />
-      </label>
-      {mode === "manual" && (
+      </div>
+      {manual ? (
         <>
-          <label>
-            {labels.start}
-            <input
-              type="date"
-              value={manualStart}
-              max={manualFinish || undefined}
-              disabled={disabled}
-              onChange={(event) => setStart(event.currentTarget.value)}
-            />
-          </label>
-          <label>
-            {labels.finish}
-            <input
-              type="date"
-              value={manualFinish}
-              min={manualStart || undefined}
-              disabled={disabled}
-              onChange={(event) => setFinish(event.currentTarget.value)}
-            />
-          </label>
+          <FieldInput
+            {...field}
+            type="date"
+            name="start"
+            label={labels.start}
+            value={task.start ?? ""}
+            onSave={(value) => saveDate({ start: value || undefined })}
+          />
+          <FieldInput
+            {...field}
+            type="date"
+            name="finish"
+            label={labels.finish}
+            value={task.finish ?? ""}
+            onSave={(value) => saveDate({ finish: value || undefined })}
+          />
         </>
-      )}
-      {mode !== "manual" && (
+      ) : (
         <>
-          <label>
+          <label className="detail-field">
             {labels.fixedDate}
             <select
               name="fixedDate"
               value={fixed}
               disabled={disabled}
-              onChange={(event) => setFixed(event.currentTarget.value)}
+              onChange={(event) => {
+                const { value } = event.currentTarget;
+                const kind =
+                  value === "fixedStart" || value === "fixedFinish"
+                    ? value
+                    : "";
+                if (
+                  kind ||
+                  !savedFixed ||
+                  onEdit({ fixedStart: undefined, fixedFinish: undefined })
+                )
+                  setChosen({ saved: savedFixed, kind });
+              }}
             >
               <option value="">{labels.noFixed}</option>
               <option value="fixedStart">{labels.fixedStart}</option>
@@ -627,144 +606,31 @@ export function TaskScheduleEditor({
             </select>
           </label>
           {fixed && (
-            <label>
-              {fixed === "fixedStart" ? labels.fixedStart : labels.fixedFinish}
-              <input
-                type="date"
-                value={fixedDate}
-                required
-                disabled={disabled}
-                onChange={(event) => setFixedDate(event.currentTarget.value)}
-              />
-            </label>
+            <FieldInput
+              key={fixed}
+              {...field}
+              type="date"
+              name="fixedDateValue"
+              label={labels[fixed]}
+              value={(fixed === savedFixed && task[fixed]) || ""}
+              onSave={(value) =>
+                edit({
+                  fixedStart: undefined,
+                  fixedFinish: undefined,
+                  [fixed]: value || undefined,
+                })
+              }
+            />
           )}
-          {bounds.map((key) => (
-            <label key={key}>
-              {labels.constraints[key]}
-              <input
-                type="date"
-                disabled={disabled}
-                value={constraints[key] ?? ""}
-                onChange={(event) =>
-                  setConstraints({
-                    ...constraints,
-                    [key]: event.currentTarget.value || undefined,
-                  })
-                }
-              />
-            </label>
-          ))}
         </>
       )}
-      {deadlineEditable && (
-        <label>
-          {labels.deadline}
-          <input
-            type="date"
-            disabled={disabled}
-            value={constraints.deadline ?? ""}
-            onChange={(event) =>
-              setConstraints({
-                ...constraints,
-                deadline: event.currentTarget.value || undefined,
-              })
-            }
-          />
-        </label>
+      {deadlineEditable && optional("deadline")}
+      {!manual && (
+        <details open={bounds.some((key) => task[key])}>
+          <summary>{labels.dateConstraints}</summary>
+          {bounds.map(optional)}
+        </details>
       )}
-      <button type="submit" disabled={disabled}>
-        {labels.save}
-      </button>
-      <dl id={effects} className="mode-effects secondary">
-        {labels.modeEffects.map(([name, effect]) => (
-          <div key={name} className="mode-effect">
-            <dt>{name}</dt>
-            <dd>{effect}</dd>
-          </div>
-        ))}
-      </dl>
-    </form>
-  );
-}
-
-export function parsePredecessors(
-  value: string,
-  wbs: ReadonlyMap<string, string>,
-) {
-  const dependencies: Dependency[] = [];
-  const seen = new Set<string>();
-  for (const entry of value
-    .trim()
-    .split(/[,;、]+/)
-    .filter(Boolean)) {
-    const match = /^([0-9]+(?:\.[0-9]+)*)(FS|SS|FF|SF)?(?:([+-]\d+)d?)?$/i.exec(
-      entry.trim(),
-    );
-    if (!match) return undefined;
-    const from = wbs.get(match[1]);
-    const type = dependencyTypes.find(
-      (type) => type === (match[2] ?? "FS").toUpperCase(),
-    );
-    const lag = Number(match[3] ?? 0);
-    if (!from || !type || !Number.isSafeInteger(lag) || seen.has(from))
-      return undefined;
-    seen.add(from);
-    dependencies.push({ from, type, lag });
-  }
-  return dependencies;
-}
-
-export function PredecessorInput({
-  initial,
-  label,
-  disabled,
-  tabStop,
-  hint,
-  onActive,
-  onEdit,
-}: {
-  initial: string;
-  label: string;
-  disabled: boolean;
-  tabStop: boolean;
-  hint: string;
-  onActive: (active: boolean) => void;
-  onEdit: (value: string) => boolean;
-}) {
-  const [value, setValue] = useState(initial);
-  const active = useRef(false);
-  const changeActive = (next: boolean) => {
-    active.current = next;
-    onActive(next);
-  };
-  useEffect(
-    () => () => {
-      // Scrolling can remove a focused row without a blur event.
-      if (active.current) onActive(false);
-    },
-    [onActive],
-  );
-  return (
-    <input
-      className="predecessor-input"
-      tabIndex={tabStop ? 0 : -1}
-      aria-label={label}
-      aria-describedby="table-hint"
-      title={hint}
-      disabled={disabled}
-      value={value}
-      onFocus={() => changeActive(true)}
-      onChange={(event) => setValue(event.currentTarget.value)}
-      onBlur={() => {
-        changeActive(false);
-        if (value !== initial && !onEdit(value)) setValue(initial);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") {
-          event.preventDefault();
-          event.currentTarget.blur();
-        }
-      }}
-    />
+    </div>
   );
 }

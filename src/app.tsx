@@ -5,7 +5,6 @@ import { type Language, messages } from "./messages";
 import type { Plan, PlanDates, PlanStore, Project, SetupPreview } from "./plan";
 import { PlanView } from "./plan-view";
 import { SetupView } from "./setup-view";
-import { wbsMessages } from "./wbs-messages";
 import {
   clearToken,
   loadToken,
@@ -13,6 +12,7 @@ import {
   rememberProject,
   saveToken,
 } from "./token-storage";
+import { wbsMessages } from "./wbs-messages";
 
 function savedToken() {
   if (typeof window === "undefined") return null;
@@ -55,7 +55,6 @@ export function App() {
   const [resuming, setResuming] = useState(false);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [removed, setRemoved] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
   const operation = useRef<AbortController | null>(null);
   const openStarted = useRef<number | null>(null);
   const tokenInput = useRef<HTMLInputElement>(null);
@@ -304,7 +303,6 @@ export function App() {
   }
 
   function resetSetup() {
-    setPaletteOpen(false);
     setResuming(false);
     setSettingUp(false);
     setPreview(null);
@@ -337,8 +335,8 @@ export function App() {
     });
   }
 
-  const alert = feedback && (
-    <p className="notice error" role="alert">
+  const problemText = feedback && (
+    <>
       {feedback instanceof GitHubError && feedback.step && (
         <>{text.errorStep[feedback.step]} </>
       )}
@@ -359,86 +357,65 @@ export function App() {
           )}
         </>
       )}
+    </>
+  );
+  const alert = problemText && (
+    <p className="notice error" role="alert">
+      {problemText}
     </p>
+  );
+
+  const languageSelect = (
+    <select
+      aria-label={text.language}
+      className="language"
+      value={language}
+      onChange={(event) => setLanguage(event.currentTarget.value as Language)}
+    >
+      <option value="ja" lang="ja">
+        日本語
+      </option>
+      <option value="en" lang="en">
+        English
+      </option>
+    </select>
   );
 
   return (
     <main
       className={screen === "plan" ? "workspace" : "setup"}
       data-busy={pending || undefined}
-      onKeyDown={(event) => {
-        if (
-          screen === "plan" &&
-          !paletteOpen &&
-          (event.metaKey || event.ctrlKey) &&
-          event.key.toLowerCase() === "k"
-        ) {
-          event.preventDefault();
-          setPaletteOpen(true);
-        }
-      }}
     >
-      <header className="app-header">
-        <div className="brand">
-          <span className="brand-icon" aria-hidden="true">
-            <i />
-            <i />
-            <i />
-          </span>
-          <h1>GitPlan</h1>
-        </div>
-        <div className="header-actions">
-          {screen === "plan" && (
-            <>
-              <button type="button" className="quiet" onClick={closeProject}>
-                {text.back}
-              </button>
-              <button
-                type="button"
-                className="icon-button quiet"
-                aria-label={text.commandPalette}
-                aria-haspopup="dialog"
-                title={`${text.commandPalette} (Cmd/Ctrl+K)`}
-                onClick={() => setPaletteOpen(true)}
-              >
-                <span aria-hidden="true">⌘</span>
-              </button>
-            </>
-          )}
-          {saved && (
-            <details className="connection-menu">
-              <summary>{text.connectionMenu}</summary>
-              <div className="connection-menu-panel">
-                <p id="disconnect-hint" className="secondary">
-                  {text.clearHint}
-                </p>
-                <button
-                  type="button"
-                  aria-describedby="disconnect-hint"
-                  onClick={disconnect}
-                >
-                  {text.clear}
-                </button>
-              </div>
-            </details>
-          )}
-          <select
-            aria-label={text.language}
-            className="language"
-            value={language}
-            onChange={(event) =>
-              setLanguage(event.currentTarget.value as Language)
-            }
-          >
-            <option value="ja" lang="ja">
-              日本語
-            </option>
-            <option value="en" lang="en">
-              English
-            </option>
-          </select>
-        </div>
-      </header>
+      {screen !== "plan" && (
+        <header className="app-header">
+          <div className="brand">
+            <span className="brand-icon" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
+            <h1>GitPlan</h1>
+          </div>
+          <div className="header-actions">
+            {saved && (
+              <details className="connection-menu">
+                <summary>{text.connectionMenu}</summary>
+                <div className="connection-menu-panel">
+                  <button
+                    type="button"
+                    className="disconnect"
+                    onClick={disconnect}
+                  >
+                    {text.clear}
+                    <small>{text.clearHint}</small>
+                  </button>
+                </div>
+              </details>
+            )}
+            {languageSelect}
+          </div>
+        </header>
+      )}
       {plan && settingUp ? (
         <SetupView
           text={text}
@@ -459,21 +436,39 @@ export function App() {
           }}
         />
       ) : plan && connection ? (
-        <>
-          {alert}
-          <PlanView
-            key={`${plan.project.id}:${cached ? "cached" : "current"}`}
-            cached={cached}
-            store={connection.store}
-            plan={plan}
-            language={language}
-            headingRef={title}
-            setupSaved={setupSaved}
-            onSetup={() => setSettingUp(true)}
-            paletteOpen={paletteOpen}
-            onClosePalette={() => setPaletteOpen(false)}
-          />
-        </>
+        <PlanView
+          key={`${plan.project.id}:${cached ? "cached" : "current"}`}
+          cached={cached}
+          store={connection.store}
+          plan={plan}
+          language={language}
+          headingRef={title}
+          setupSaved={setupSaved}
+          onSetup={() => setSettingUp(true)}
+          onSetupSeen={() => setSetupSaved(false)}
+          onBack={closeProject}
+          problem={problemText}
+          onDismissProblem={() => setFeedback(null)}
+          appSettings={
+            <>
+              {/* biome-ignore lint/a11y/noLabelWithoutControl: languageSelect is the control. */}
+              <label className="menu-field">
+                {text.language}
+                {languageSelect}
+              </label>
+              {saved && (
+                <button
+                  type="button"
+                  className="disconnect"
+                  onClick={disconnect}
+                >
+                  {text.clear}
+                  <small>{text.clearHint}</small>
+                </button>
+              )}
+            </>
+          }
+        />
       ) : screen === "resuming" ? (
         <section className="setup-card">
           <h2 ref={title} tabIndex={-1}>

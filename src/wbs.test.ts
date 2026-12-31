@@ -288,6 +288,7 @@ test("SYN-5: 破棄すると反映済みの変更と表示設定を残し、未�
     ),
     applyMode: "automatic" as const,
     columnLayout: { order: ["task"], hidden: ["finish"] },
+    scale: "month" as const,
     creations: { "draft-new": { repository: "octo/plan" } },
   };
   const step = nextTaskWrite("project", draft.base, draft.tasks);
@@ -301,6 +302,7 @@ test("SYN-5: 破棄すると反映済みの変更と表示設定を残し、未�
   expect(undoDraft(discarded, false)).toBe(discarded);
   expect(discarded.creations).toEqual({});
   expect(discarded.applyMode).toBe("automatic");
+  expect(discarded.scale).toBe("month");
   expect(discarded.columnLayout).toEqual({
     order: ["task"],
     hidden: ["finish"],

@@ -76,8 +76,14 @@ const holidaysByYear: Record<number, string> = {
   2027: "01-01 01-11 02-11 02-23 03-21 03-22 04-29 05-03 05-04 05-05 07-19 08-11 09-20 09-23 10-11 11-03 11-23",
 };
 
-export const japaneseHolidayYears = Object.keys(holidaysByYear).map(Number);
+const years = Object.keys(holidaysByYear).map(Number);
+/** The government announces the holidays of a year only in the year before. */
+export const lastHolidayYear = Math.max(...years);
 
-export function japaneseHolidays(year: number): string[] {
-  return holidaysByYear[year]?.split(" ").map((day) => `${year}-${day}`) ?? [];
+export function japaneseHolidaysFrom(first: number): string[] {
+  return years
+    .filter((year) => year >= first)
+    .flatMap((year) =>
+      holidaysByYear[year].split(" ").map((day) => `${year}-${day}`),
+    );
 }

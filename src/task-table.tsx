@@ -1,30 +1,35 @@
 import {
   type CSSProperties,
+  type ReactNode,
   type RefObject,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import type { Command } from "./command-palette";
-import { dependencyMessages } from "./dependency-editor";
+import { moveFocus, type Point, usePlacement } from "./popup";
 import type { Language } from "./messages";
-import { dependencyTypes } from "./schedule-fields";
-import { scheduleMessages } from "./schedule-view";
 import { wbsMessages } from "./wbs-messages";
 
-export type TaskCommand = Command & { keys?: string; href?: string };
+export type TaskCommand = {
+  name: string;
+  keys?: string;
+  href?: string;
+  disabled?: boolean;
+  run: () => void;
+};
 
 const mac = /Mac|iPhone|iPad/.test(navigator.platform);
 export const shortcuts = {
   add: "Enter",
-  rename: mac ? "⌘Enter" : "Ctrl+Enter",
+  rename: "R",
+  details: "Space",
   indent: "Tab",
   outdent: "Shift+Tab",
   up: mac ? "⌥↑" : "Alt+↑",
   down: mac ? "⌥↓" : "Alt+↓",
   remove: mac ? "⌫" : "Delete",
-  copy: mac ? "⌘C" : "Ctrl+C",
-  paste: mac ? "⌘V" : "Ctrl+V",
+  copy: "C",
+  paste: "V",
   undo: mac ? "⌘Z" : "Ctrl+Z",
   redo: mac ? "⇧⌘Z" : "Ctrl+Shift+Z",
 };
@@ -84,32 +89,31 @@ export function TaskNameInput({
 export function TaskMenu({
   commands,
   label,
+  notes,
   at,
   onRun,
   onClose,
 }: {
   commands: TaskCommand[];
   label: string;
-  at: { x: number; y: number };
+  notes: string[];
+  at: Point;
   onRun: (command: TaskCommand) => void;
   onClose: (restoreFocus: boolean) => void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
+  usePlacement(menu, at);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Opening the menu at another row focuses its first entry again.
   useLayoutEffect(() => {
-    const element = menu.current;
-    if (!element) return;
-    const { width, height } = element.getBoundingClientRect();
-    element.style.left = `${Math.max(8, Math.min(at.x, window.innerWidth - width - 8))}px`;
-    element.style.top = `${Math.max(8, Math.min(at.y, window.innerHeight - height - 8))}px`;
-    element.querySelector<HTMLElement>(items)?.focus();
+    menu.current?.querySelector<HTMLElement>(items)?.focus();
   }, [at]);
   return (
     <div
       ref={menu}
       role="menu"
       tabIndex={-1}
-      className="task-menu"
-      aria-label={label}
+      className="popup task-menu"
+      aria-label={[label, ...notes].join(" · ")}
       onContextMenu={(event) => event.preventDefault()}
       onBlur={(event) => {
         if (
@@ -125,21 +129,14 @@ export function TaskMenu({
           onClose(true);
           return;
         }
-        const entries = [
-          ...event.currentTarget.querySelectorAll<HTMLElement>(items),
-        ];
-        const current = entries.indexOf(document.activeElement as HTMLElement);
-        const next = {
-          ArrowDown: (current + 1) % entries.length,
-          ArrowUp: (Math.max(current, 0) - 1 + entries.length) % entries.length,
-          Home: 0,
-          End: entries.length - 1,
-        }[event.key];
-        if (next === undefined) return;
-        event.preventDefault();
-        entries[next]?.focus();
+        moveFocus(event, items);
       }}
     >
+      {notes.map((note) => (
+        <p key={note} role="presentation" className="menu-note">
+          {note}
+        </p>
+      ))}
       {commands.map((command) =>
         command.href ? (
           <a
@@ -172,13 +169,7 @@ export function TaskMenu({
 }
 const items = '[role="menuitem"]:not(:disabled)';
 
-export function TableHelp({
-  language,
-  dependencies,
-}: {
-  language: Language;
-  dependencies: boolean;
-}) {
+export function TableHelp({ language }: { language: Language }) {
   const text = wbsMessages[language];
   const rows = [
     ["↑ ↓", text.keySelect],
@@ -189,76 +180,47 @@ export function TableHelp({
     [shortcuts.outdent, text.outdent],
     [`${shortcuts.up} ${shortcuts.down}`, text.keyReorder],
     ["Delete / Backspace", text.remove],
-    [`${shortcuts.copy} ${shortcuts.paste}`, text.keyCopy],
+    [`${shortcuts.copy} / ${shortcuts.paste}`, text.keyCopy],
+    [mac ? "⌘C" : "Ctrl+C", text.keyCopyText],
     ["Shift+F10", text.keyMenu],
+    [`${shortcuts.undo} ${shortcuts.redo}`, `${text.undo} / ${text.redo}`],
+    [shortcuts.details, text.keyDetails],
     ["Esc → Tab", text.keyLeave],
   ];
   return (
-    <details
-      className="plan-export-menu table-help"
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget))
-          event.currentTarget.open = false;
-      }}
-      onKeyDown={(event) => {
-        if (event.key !== "Escape" || !event.currentTarget.open) return;
-        event.stopPropagation();
-        event.currentTarget.open = false;
-        event.currentTarget.querySelector("summary")?.focus();
-      }}
-    >
-      <summary>{text.keys}</summary>
-      <div className="plan-export-options">
-        <dl>
-          {rows.map(([keys, action]) => (
-            <div key={keys}>
-              <dt>
-                <kbd>{keys}</kbd>
-              </dt>
-              <dd>{action}</dd>
-            </div>
-          ))}
-        </dl>
-        {dependencies && (
-          <>
-            <p>{scheduleMessages[language].predecessor}</p>
-            <dl>
-              {dependencyTypes.map((type) => (
-                <div key={type}>
-                  <dt>3{type}</dt>
-                  <dd>{dependencyMessages[language].types[type]}</dd>
-                </div>
-              ))}
-              {[2, -1].map((lag) => (
-                <div key={lag}>
-                  <dt>{`3FS${lag > 0 ? "+" : ""}${lag}d`}</dt>
-                  <dd>{dependencyMessages[language].lagDays(lag)}</dd>
-                </div>
-              ))}
-            </dl>
-          </>
-        )}
-      </div>
-    </details>
+    <div className="table-help">
+      <h2>{text.keys}</h2>
+      <dl>
+        {rows.map(([keys, action]) => (
+          <div key={keys}>
+            <dt>
+              <kbd>{keys}</kbd>
+            </dt>
+            <dd>{action}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
   );
 }
 
-export function RemoveDialog({
-  message,
-  language,
-  automatic,
+export function ConfirmDialog({
+  label,
+  confirm,
+  cancel,
   disabled,
-  onRemove,
+  onConfirm,
   onClose,
+  children,
 }: {
-  message: string;
-  language: Language;
-  automatic: boolean;
-  disabled: boolean;
-  onRemove: () => void;
+  label: string;
+  confirm: string;
+  cancel: string;
+  disabled?: boolean;
+  onConfirm: () => void;
   onClose: () => void;
+  children: ReactNode;
 }) {
-  const text = wbsMessages[language];
   const dialog = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const element = dialog.current;
@@ -268,25 +230,21 @@ export function RemoveDialog({
   return (
     <dialog
       ref={dialog}
-      className="command-palette remove-dialog"
-      aria-label={text.remove}
+      className="modal-dialog confirm-dialog"
+      aria-label={label}
       onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
       }}
     >
-      <p>{message}</p>
-      <p>
-        {text.issueKept}{" "}
-        {automatic ? text.appliesAutomatically : text.notApplied}
-      </p>
+      {children}
       <div className="wbs-actions">
-        <button type="button" disabled={disabled} onClick={onRemove}>
-          {text.remove}
+        <button type="button" disabled={disabled} onClick={onConfirm}>
+          {confirm}
         </button>
         <button type="button" onClick={onClose}>
-          {text.cancel}
+          {cancel}
         </button>
       </div>
     </dialog>

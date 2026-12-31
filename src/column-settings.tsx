@@ -1,5 +1,7 @@
 import type { Column } from "@tanstack/react-table";
 import { type PointerEvent, useLayoutEffect, useRef, useState } from "react";
+import { narrowest, widest } from "./columns";
+import { type DateStyle, dateStyles, formatDate } from "./dates";
 import type { Language } from "./messages";
 import type { TaskRow } from "./plan";
 import type { ColumnLayout } from "./wbs";
@@ -10,13 +12,17 @@ export function ColumnSettings({
   layout,
   language,
   disabled,
+  taskWidth,
   onChange,
+  onResize,
 }: {
   columns: Column<TaskRow, unknown>[];
   layout?: ColumnLayout;
   language: Language;
   disabled: boolean;
+  taskWidth: number;
   onChange: (layout?: ColumnLayout) => void;
+  onResize: (width: number) => void;
 }) {
   const text = wbsMessages[language];
   const order = columns.map(({ id }) => id);
@@ -35,7 +41,7 @@ export function ColumnSettings({
     const reordered = [...order];
     const [id] = reordered.splice(index, 1);
     reordered.splice(next, 0, id);
-    onChange({ order: reordered, hidden: layout?.hidden ?? [] });
+    onChange({ ...layout, order: reordered, hidden: layout?.hidden ?? [] });
   }
 
   function endDrag() {
@@ -69,6 +75,29 @@ export function ColumnSettings({
       onPointerCancel={endDrag}
     >
       <legend>{text.columns}</legend>
+      <label className="date-style">
+        {text.dateStyle}
+        <select
+          name="dateStyle"
+          value={layout?.dateStyle ?? "iso"}
+          onChange={(event) => {
+            const { value } = event.currentTarget;
+            const dateStyle = dateStyles.find((style) => style === value);
+            onChange({
+              ...layout,
+              order: layout?.order ?? [],
+              hidden: layout?.hidden ?? [],
+              dateStyle,
+            });
+          }}
+        >
+          {dateStyles.map((style: DateStyle) => (
+            <option key={style} value={style}>
+              {formatDate("2027-01-08", style, language)}
+            </option>
+          ))}
+        </select>
+      </label>
       <p className="secondary">{text.columnOrder}</p>
       <ol>
         {columns.map((entry, index) => {
@@ -106,11 +135,21 @@ export function ColumnSettings({
                     const hidden = new Set(layout?.hidden);
                     if (event.currentTarget.checked) hidden.delete(id);
                     else hidden.add(id);
-                    onChange({ order, hidden: [...hidden] });
+                    onChange({ ...layout, order, hidden: [...hidden] });
                   }}
                 />
                 {name}
               </label>
+              {id === "task" ? (
+                <WidthInput
+                  key={taskWidth}
+                  label={text.columnWidth(name)}
+                  width={taskWidth}
+                  onSave={onResize}
+                />
+              ) : (
+                <span />
+              )}
               {([-1, 1] as const).map((offset) => {
                 const next = index + offset;
                 const atEdge = next < 0 || next >= order.length;
@@ -141,6 +180,40 @@ export function ColumnSettings({
         {text.resetColumns}
       </button>
     </fieldset>
+  );
+}
+
+function WidthInput({
+  label,
+  width,
+  onSave,
+}: {
+  label: string;
+  width: number;
+  onSave: (width: number) => void;
+}) {
+  const [text, setText] = useState(String(width));
+  const save = () => {
+    const next = Math.round(Number(text));
+    if (next >= narrowest && next <= widest) {
+      if (next !== width) onSave(next);
+    } else setText(String(width));
+  };
+  return (
+    <input
+      type="number"
+      className="column-width"
+      aria-label={label}
+      title={label}
+      min={narrowest}
+      max={widest}
+      value={text}
+      onChange={(event) => setText(event.currentTarget.value)}
+      onBlur={save}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") save();
+      }}
+    />
   );
 }
 

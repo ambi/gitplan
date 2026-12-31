@@ -12,7 +12,7 @@ import {
   groupChanges,
 } from "./wbs-diff";
 import { wbsMessages } from "./wbs-messages";
-import { ApplyProblem } from "./wbs-panel";
+import { applyProblem } from "./wbs-panel";
 
 type Wbs = ReturnType<typeof useWbs>;
 
@@ -170,7 +170,7 @@ export function ApplyDialog({
   return (
     <dialog
       ref={dialog}
-      className="command-palette apply-dialog"
+      className="modal-dialog apply-dialog"
       aria-labelledby="apply-title"
       onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => {
@@ -188,7 +188,11 @@ export function ApplyDialog({
         {discarding ? text.discardTitle : text.preview}
       </h3>
       {!discarding && <p>{text.target(title, number)}</p>}
-      <ApplyProblem wbs={wbs} language={language} />
+      {wbs.problem && (
+        <p className="notice error" role="alert">
+          {applyProblem({ wbs, language })}
+        </p>
+      )}
       {discard ? (
         <>
           {discard.changes.length > 0 ? (
