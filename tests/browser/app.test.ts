@@ -1750,14 +1750,17 @@ test("EDT-2: 表示列をドラッグとキー操作で並べ替え、リセッ�
       clickCount: 1,
       ...source,
     });
+    // Without the button, Chrome can drop the pointer capture and end the drag.
     await view.cdp("Input.dispatchMouseEvent", {
       type: "mouseMoved",
+      button: "left",
       buttons: 1,
       x: source.x,
       y: source.y - 12,
     });
     await view.cdp("Input.dispatchMouseEvent", {
       type: "mouseMoved",
+      button: "left",
       buttons: 1,
       ...point,
     });
