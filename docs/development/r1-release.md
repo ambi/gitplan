@@ -15,15 +15,15 @@ R1 の性能は、実 Project の読み込みと 500 タスクの模擬テスト
 
 ## 静的サイトの公開
 
-公開先のアカウント、URL、デプロイするコミット、実施時期を Issue #6 に書き、作業前に承認を得ます。公開時に知らせる相手も、そのときに決めます。
+新しい公開先を使い始めるときは、公開先のアカウント、URL、デプロイするコミット、実施時期を Issue #6 に書き、作業前に承認を得ます。公開時に知らせる相手も、そのときに決めます。承認済みの GitHub Pages の試用サイトは、`main` に push するたびに自動で更新します。
 
 ### GitHub Pages を使う場合
 
 開発者本人の試用には、公開リポジトリ `ambi/gitplan` から `https://ambi.github.io/gitplan/` に配信します。同じ `ambi.github.io` 上のページからブラウザに保存したトークンや計画のキャッシュを読めるため、開発者が同じオリジンの配信内容を管理する間の試用先とします。[GitHub Pages の利用条件](https://docs.github.com/en/pages/getting-started-with-github-pages) [同一オリジンポリシー](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Same-origin_policy)
 
 1. `origin/main` を取得し、試用時に GitHub に保存した設定を含む最新の `main` に変更を取り込みます。取り込み結果に対して `mise run check` を実行し、成功したコミットを `main` に push します。
-2. `ambi/gitplan` の Pages の公開元に GitHub Actions を設定し、`main` で `gh workflow run pages.yml --repo ambi/gitplan --ref main` を実行します。ワークフローが検査した `dist/` を配信します。
-3. 公開 URL が HTTPS で応答し、`/gitplan/` 配下で JavaScript と CSS が読み込まれることを確認します。検証用 Project で接続、起動、編集、書き出しを確かめます。URL、コミット、実施時刻、検査結果を Issue #6 に記録します。公開後の確認で問題が出たら、初回は Pages を停止します。
+2. `ambi/gitplan` の Pages の公開元に GitHub Actions を設定します。`main` に push すると `pages.yml` が `mise run check` を実行し、通過したら `dist/` を配信します。検査に落ちたコミットは配信せず、公開サイトは前のバージョンのまま残ります。push せずに配信し直すときは、`gh workflow run pages.yml --repo ambi/gitplan --ref main` を実行します。
+3. 初回の公開では、公開 URL が HTTPS で応答し、`/gitplan/` 配下で JavaScript と CSS が読み込まれることを確認します。検証用 Project で接続、起動、編集、書き出しを確かめます。URL、コミット、実施時刻、検査結果を Issue #6 に記録します。問題が出たら Pages を停止します。2 回目以降の更新では、`pages.yml` の成功を確認します。更新後に問題が出たら、原因のコミットを `main` で取り消して push します。
 
 第三者への案内に使う専用オリジンは、次の手順で設定します。
 

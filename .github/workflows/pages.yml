@@ -1,6 +1,8 @@
 name: Publish trial to GitHub Pages
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
