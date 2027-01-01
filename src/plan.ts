@@ -1,3 +1,7 @@
+import type { ResourceSettings } from "./resources";
+import type { Delays, LevelingSettings } from "./leveling";
+import type { Baseline, BaselineEntry } from "./baseline";
+
 export type Project = { id: string; title: string; number: number };
 export type ProjectCatalog = {
   viewerId: string;
@@ -43,6 +47,9 @@ export type Task = {
   dependencyText?: string;
   predecessorRefs?: IssueIdentity[];
   constraintText?: string;
+  resourceAssignments?: string;
+  effortMinutes?: number;
+  repositoryPrivate?: boolean;
 };
 
 export type PlanDates = { start: string; finish: string };
@@ -58,7 +65,7 @@ export const legacyDateNames: PlanDates = {
 };
 
 export type PlanSettings = {
-  version: 1;
+  version: 1 | 2;
   projectId: string;
   calendar: {
     weekdays: number[];
@@ -89,6 +96,14 @@ export type SetupPreview = {
   dateFields: PlanDates;
 };
 
+export type ResourceSetup = {
+  repository: string;
+  branch: string;
+  path: string;
+  visibility: "PUBLIC" | "PRIVATE" | "INTERNAL";
+  fields: SetupField[];
+};
+
 export type Plan = {
   project: Project;
   tasks: ReadonlyMap<string, Task>;
@@ -98,6 +113,8 @@ export type Plan = {
   hasDrafts: boolean;
   availableDateFields: string[];
   settings?: { repository: string; config: PlanSettings };
+  resources?: ResourceSettings;
+  leveling?: LevelingSettings;
   scheduleFields?: Partial<
     Record<ScheduleField, { id: string; options?: Record<string, string> }>
   >;
@@ -113,7 +130,9 @@ export type ScheduleField =
   | "actualFinish"
   | "mode"
   | "dependencyText"
-  | "constraintText";
+  | "constraintText"
+  | "resourceAssignments"
+  | "effortMinutes";
 
 export function hasScheduleFields(fields: Plan["scheduleFields"]) {
   return Boolean(
@@ -210,6 +229,30 @@ export interface PlanStore {
     anchor: PlanSettings["anchor"],
     signal?: AbortSignal,
   ): Promise<NonNullable<Plan["settings"]>>;
+  previewResources(plan: Plan, signal?: AbortSignal): Promise<ResourceSetup>;
+  enableResources(
+    plan: Plan,
+    preview: ResourceSetup,
+    signal?: AbortSignal,
+  ): Promise<Plan>;
+  writeResources(
+    plan: Plan,
+    resources: ResourceSettings,
+    signal?: AbortSignal,
+  ): Promise<ResourceSettings>;
+  writeLeveling(
+    plan: Plan,
+    delays: Delays,
+    signal?: AbortSignal,
+  ): Promise<LevelingSettings>;
+  listBaselines(plan: Plan, signal?: AbortSignal): Promise<BaselineEntry[]>;
+  readBaseline(plan: Plan, id: string, signal?: AbortSignal): Promise<Baseline>;
+  writeBaseline(
+    plan: Plan,
+    preview: Baseline,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<BaselineEntry>;
 }
 
 export type TaskRow = { task: Task; wbs: string; depth: number };

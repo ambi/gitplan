@@ -33,6 +33,7 @@ import { PlanExport } from "./plan-export";
 import {
   dateOf,
   dateParts,
+  dayNumber,
   type DateStyle,
   formatDate,
   isoDate,
@@ -57,12 +58,7 @@ import {
   type Task,
   type TaskRow,
 } from "./plan";
-import {
-  calculateSchedule,
-  shownDates,
-  taskDependencies,
-  taskMode,
-} from "./schedule";
+import { hasStarted, shownDates, taskDependencies, taskMode } from "./schedule";
 import { dependencyPatch } from "./schedule-fields";
 import {
   DependencyEditor,
@@ -105,6 +101,23 @@ import {
 import { copyTasks, editTasks, families } from "./wbs";
 import { ApplyDialog } from "./apply-dialog";
 import { applyProblem, Conflicts, problemText } from "./wbs-panel";
+import {
+  AssignmentEditor,
+  EffortEditor,
+  ResourcePanel,
+  resourceTitle,
+  Workload,
+  workloadTitle,
+} from "./resource-view";
+import { resourceLoad, withEffortDurations } from "./resource-schedule";
+import { LevelingPanel, levelingTitle } from "./leveling-view";
+import { scheduleWithLeveling } from "./leveling";
+import type { Baseline } from "./baseline";
+import {
+  BaselinePanel,
+  baselineTitle,
+  baselineDateLabel,
+} from "./baseline-view";
 import { wbsMessages } from "./wbs-messages";
 import { rowState } from "./row-state";
 import {
@@ -164,7 +177,14 @@ type GanttDrag = {
 const tipAt = ({ at }: GanttDrag) => ({ x: at.clientX, y: at.clientY });
 
 /** The panel on the right shows one of these at a time. */
-type Panel = "task" | "settings" | "conflicts";
+type Panel =
+  | "task"
+  | "settings"
+  | "resources"
+  | "workload"
+  | "leveling"
+  | "baseline"
+  | "conflicts";
 
 type Props = {
   plan: Plan;
@@ -210,6 +230,7 @@ export function PlanView({
   const openHelp = (topic?: HelpTopic) => setHelp({ topic });
   const [exportKind, setExportKind] = useState<"print" | "svg">();
   const [panel, setPanel] = useState<Panel>();
+  const [baseline, setBaseline] = useState<Baseline>();
   const calendarOpen = panel === "settings";
   const settingsDirty = useRef(false);
   const changeSettingsDirty = useCallback((dirty: boolean) => {
@@ -301,13 +322,25 @@ export function PlanView({
   const addButton = useRef<HTMLButtonElement>(null);
   const repository = plan.settings?.config.defaultRepository;
   const config = calendarPreview ?? plan.settings?.config;
+  const dragConfig = useMemo(
+    () =>
+      config
+        ? {
+            ...config,
+            resources: plan.resources,
+            delays: plan.leveling?.delays,
+          }
+        : undefined,
+    [config, plan.resources, plan.leveling?.delays],
+  );
   const cannotReview =
     wbs.applying ||
     !wbs.editable ||
     wbs.draft.conflicts.length > 0 ||
     calendarOpen;
   const applyDialogOpen = wbs.reviewing || wbs.discard !== undefined;
-  const disabled = cannotReview || applyDialogOpen;
+  const disabled =
+    cannotReview || applyDialogOpen || Boolean(wbs.draft.pendingLeveling);
   const applyDialogWasOpen = useRef(false);
   useLayoutEffect(() => {
     // The button that opened the dialog can disappear after applying or discarding.
@@ -348,24 +381,33 @@ export function PlanView({
       ? focus
         ? panelHeading
         : undefined
-      : panel === "settings"
+      : panel === "settings" ||
+          panel === "resources" ||
+          panel === "workload" ||
+          panel === "leveling" ||
+          panel === "baseline"
         ? planButton
         : panel === "conflicts"
           ? applyButton
           : undefined;
-    if (panel === "settings" && next !== "settings") {
+    if ((panel === "settings" || panel === "resources") && next !== panel) {
       settingsDirty.current = false;
       setCalendarPreview(undefined);
     }
     if (panel === "task" && !next && wbs.editable && activeTask)
       focusTask.current = { id: activeTask.id };
+    if (next !== "baseline") setBaseline(undefined);
     if (focusNext.current) focusTask.current = undefined;
     setPanel(next);
   }
 
   /** Asks first when unsaved plan settings would be lost. */
   function requestPanel(next?: Panel, focus = false) {
-    if (panel === "settings" && next !== "settings" && settingsDirty.current)
+    if (
+      (panel === "settings" || panel === "resources") &&
+      next !== panel &&
+      settingsDirty.current
+    )
       setLeavingSettings({ next, focus });
     else showPanel(next, focus);
   }
@@ -660,7 +702,7 @@ export function PlanView({
     value: string,
   ): string | undefined {
     if (value === cellEdit?.initial) return undefined;
-    if (disabled || !config) return editText.blocked;
+    if (disabled || !dragConfig) return editText.blocked;
     const schedulePatch = (patch: Partial<Task>) =>
       wbs.edit({ kind: "schedule", id: task.id, patch })
         ? undefined
@@ -672,7 +714,7 @@ export function PlanView({
     }
     const result = dateEdit({
       tasks: plan.tasks,
-      config,
+      config: dragConfig,
       bars: geometry.bars,
       id: task.id,
       field,
@@ -801,12 +843,27 @@ export function PlanView({
     null,
   );
   const [today] = useState(() => localToday(new Date()));
+  const scheduleTasks = useMemo(
+    () => withEffortDurations(plan.tasks, plan.resources),
+    [plan.tasks, plan.resources],
+  );
   const schedule = useMemo(
     () =>
       config
-        ? calculateSchedule(plan.tasks, config.calendar, config.anchor)
+        ? scheduleWithLeveling(
+            plan.tasks,
+            config,
+            plan.resources,
+            wbs.draft.pendingLeveling?.after ?? plan.leveling?.delays,
+          )
         : undefined,
-    [plan.tasks, config],
+    [
+      plan.tasks,
+      plan.resources,
+      plan.leveling,
+      config,
+      wbs.draft.pendingLeveling,
+    ],
   );
   const tasks = useMemo(() => {
     const shown = adding
@@ -825,18 +882,32 @@ export function PlanView({
           }).map((task) => [task.id, task]),
         )
       : plan.tasks;
-    return orderTasks(shown).map((row) => ({
-      ...row,
-      task: {
-        ...row.task,
-        ...shownDates(row.task, schedule, config?.anchor.date),
-      },
-    }));
-  }, [plan.tasks, config, schedule, adding, addAfter]);
+    return orderTasks(shown).map((row) => {
+      const input = scheduleTasks.get(row.task.id) ?? row.task;
+      return {
+        ...row,
+        task: {
+          ...row.task,
+          duration: input.duration,
+          ...shownDates(input, schedule, config?.anchor.date),
+        },
+      };
+    });
+  }, [plan.tasks, scheduleTasks, config, schedule, adding, addAfter]);
   const planRows = useMemo(
     () => tasks.filter(({ task }) => task.id !== newRowId),
     [tasks],
   );
+  const workload = useMemo(() => {
+    if (panel !== "workload" || !plan.resources || !config) return undefined;
+    return resourceLoad(
+      planRows.map(({ task }) =>
+        hasStarted(task) ? (plan.tasks.get(task.id) ?? task) : task,
+      ),
+      plan.resources,
+      config.calendar,
+    );
+  }, [panel, plan.resources, config, plan.tasks, planRows]);
   useLayoutEffect(() => {
     if (!selected) return;
     const index = planRows.findIndex(({ task }) => task.id === activeTask?.id);
@@ -874,7 +945,19 @@ export function PlanView({
     });
   const cyclePath = (path: string[]) =>
     path.map((id) => plan.tasks.get(id)?.title ?? id).join(" → ");
-  const geometry = useMemo(() => timeline(tasks, today), [tasks, today]);
+  const baselineDates = useMemo(
+    () =>
+      new Map(
+        (panel === "baseline" ? (baseline?.tasks ?? []) : [])
+          .filter(({ id }) => plan.tasks.has(id))
+          .map((task) => [task.id, task]),
+      ),
+    [baseline, panel, plan.tasks],
+  );
+  const geometry = useMemo(
+    () => timeline(tasks, today, baselineDates.values()),
+    [tasks, today, baselineDates],
+  );
   const dayWidth = dayWidths[scale];
   const x = (day: number) => (day - geometry.first) * dayWidth;
   const chartWidth = Math.max(x(geometry.end), width);
@@ -1018,17 +1101,17 @@ export function PlanView({
 
   const dragResult = useCallback(
     (id: string, kind: DragKind, delta: number) =>
-      delta && config
+      delta && dragConfig
         ? previewDrag({
             tasks: plan.tasks,
-            config,
+            config: dragConfig,
             bars: geometry.bars,
             id,
             kind,
             delta,
           })
         : undefined,
-    [plan.tasks, config, geometry],
+    [plan.tasks, dragConfig, geometry],
   );
 
   function finishGanttDrag(point: ChartPoint) {
@@ -1093,10 +1176,10 @@ export function PlanView({
       to && linkFrom && !linkReason
         ? linkPatch(plan.tasks, linkFrom, to)
         : undefined;
-    return to && patch && config
-      ? movedBars(plan.tasks, config, geometry.bars, to.id, patch).moved
+    return to && patch && dragConfig
+      ? movedBars(plan.tasks, dragConfig, geometry.bars, to.id, patch).moved
       : undefined;
-  }, [plan.tasks, config, geometry, linkFrom, linkTarget, linkReason]);
+  }, [plan.tasks, dragConfig, geometry, linkFrom, linkTarget, linkReason]);
   const movedPreview = dragPreview?.moved ?? linkMoves;
   const linkSource = linkFrom ? geometry.bars.get(linkFrom) : undefined;
 
@@ -1810,7 +1893,7 @@ export function PlanView({
     ),
   ];
   const applyStatus = () => {
-    const count = wbs.changes.length;
+    const count = wbs.changeCount;
     if (wbs.savingSettings) return scheduleText.savingCalendar;
     if (wbs.applying) return editText.remaining(count);
     const pending = count ? editText.pending(count) : editText.noChanges;
@@ -1828,7 +1911,7 @@ export function PlanView({
       return { icon: "warning", label: editText.stateConflict, name: "failed" };
     if (wbs.applyFailed)
       return { icon: "warning", label: editText.stateFailed, name: "failed" };
-    if (!wbs.changes.length) return { icon: "done", name: "done" };
+    if (!wbs.changeCount) return { icon: "done", name: "done" };
     if (wbs.waiting)
       return { icon: "waiting", label: editText.stateWaiting, name: "waiting" };
     return { icon: "apply", name: "pending" };
@@ -1920,6 +2003,24 @@ export function PlanView({
         onEdit={onEdit}
         onAbandon={setUnsaved}
       >
+        {plan.resources && !parentIds.has(task.id) && task.duration !== 0 && (
+          <AssignmentEditor
+            task={task}
+            settings={plan.resources}
+            language={language}
+            editable={wbs.editable && !disabled}
+            onEdit={onEdit}
+          />
+        )}
+        {plan.resources && !parentIds.has(task.id) && task.duration !== 0 && (
+          <EffortEditor
+            task={task}
+            settings={plan.resources}
+            language={language}
+            editable={wbs.editable && !disabled}
+            onEdit={onEdit}
+          />
+        )}
         <section className="detail-section" aria-label={scheduleText.schedule}>
           <h3>{scheduleText.schedule}</h3>
           {wbs.editable &&
@@ -2183,6 +2284,51 @@ export function PlanView({
                     {text.setup}
                   </button>
                 )}
+                {plan.settings && (wbs.editable || plan.resources) && (
+                  <button
+                    type="button"
+                    disabled={wbs.applying || applyDialogOpen}
+                    onClick={() => {
+                      close();
+                      requestPanel("resources", true);
+                    }}
+                  >
+                    {resourceTitle(language)}
+                  </button>
+                )}
+                {plan.resources && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      close();
+                      requestPanel("workload", true);
+                    }}
+                  >
+                    {workloadTitle(language)}
+                  </button>
+                )}
+                {plan.resources && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      close();
+                      requestPanel("leveling", true);
+                    }}
+                  >
+                    {levelingTitle(language)}
+                  </button>
+                )}
+                {plan.resources && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      close();
+                      requestPanel("baseline", true);
+                    }}
+                  >
+                    {baselineTitle(language)}
+                  </button>
+                )}
                 <p className="menu-note task-count">
                   {text.taskCount(planRows.length)}
                 </p>
@@ -2332,7 +2478,7 @@ export function PlanView({
             )}
           </MenuButton>
         )}
-        {(wbs.editable || wbs.changes.length > 0) && (
+        {(wbs.editable || wbs.changeCount > 0) && (
           <MenuButton
             buttonRef={applyButton}
             className={`bar-button apply-button apply-${status.name}`}
@@ -2344,7 +2490,7 @@ export function PlanView({
                 {status.label && (
                   <span className="apply-state">{status.label}</span>
                 )}
-                {wbs.changes.length > 0 && wbs.changes.length}
+                {wbs.changeCount > 0 && wbs.changeCount}
               </>
             }
           >
@@ -2367,7 +2513,7 @@ export function PlanView({
                       {editText.resolveConflicts}
                     </button>
                   ) : (
-                    wbs.changes.length > 0 && (
+                    wbs.changeCount > 0 && (
                       <button
                         type="button"
                         className="primary"
@@ -2404,7 +2550,7 @@ export function PlanView({
                     <p>{editText.applyModeHint[wbs.applyMode]}</p>
                   </section>
                 )}
-                {wbs.changes.length > 0 && wbs.editable && (
+                {wbs.changeCount > 0 && wbs.editable && (
                   <section>
                     <button
                       type="button"
@@ -2487,6 +2633,34 @@ export function PlanView({
         />
       )}
       {applyDialogOpen && <ApplyDialog wbs={wbs} language={language} />}
+      {wbs.effortSwitch && (
+        <ConfirmDialog
+          label={
+            language === "ja"
+              ? "期間指定への切り替え"
+              : "Switch to fixed duration"
+          }
+          confirm={
+            language === "ja"
+              ? "期間を保存して続ける"
+              : "Keep duration and continue"
+          }
+          cancel={language === "ja" ? "キャンセル" : "Cancel"}
+          onConfirm={() => wbs.finishEffortSwitch(true)}
+          onClose={() => wbs.finishEffortSwitch(false)}
+        >
+          <p>
+            {language === "ja"
+              ? "次のタスクの工数指定を外して、期間を保存します。"
+              : "This change switches the following tasks to a fixed duration."}
+          </p>
+          <ul>
+            {wbs.effortSwitch.map((id) => (
+              <li key={id}>{plan.tasks.get(id)?.title ?? id}</li>
+            ))}
+          </ul>
+        </ConfirmDialog>
+      )}
       {removing && (
         <ConfirmDialog
           label={editText.remove}
@@ -2979,6 +3153,35 @@ export function PlanView({
                       y2={(endRow - firstRow) * rowHeight}
                     />
                   )}
+                  {visible.map(({ index }) => {
+                    const { id } = tasks[index].task;
+                    const dates = baselineDates.get(id);
+                    if (
+                      !dates?.start ||
+                      !dates.finish ||
+                      dates.finish < dates.start
+                    )
+                      return null;
+                    const start = x(dayNumber(dates.start)) - left;
+                    const finish = x(dayNumber(dates.finish) + 1) - left;
+                    return (
+                      <rect
+                        key={id}
+                        className="baseline-bar"
+                        data-baseline-task={id}
+                        x={start}
+                        y={y(index) + 9}
+                        width={finish - start}
+                        height={4}
+                        rx={2}
+                      >
+                        <title>
+                          {baselineDateLabel(language)} · {dates.start} –{" "}
+                          {dates.finish}
+                        </title>
+                      </rect>
+                    );
+                  })}
                   {geometry.arrows.flatMap(({ from, to, type }) => {
                     if (
                       Math.min(from.row, to.row) >= endRow ||
@@ -3206,9 +3409,17 @@ export function PlanView({
               <h2 id="panel-title" ref={panelHeading} tabIndex={-1}>
                 {panel === "settings"
                   ? scheduleText.settings
-                  : panel === "conflicts"
-                    ? editText.conflicts
-                    : (detailTask?.title ?? tracking.details)}
+                  : panel === "resources"
+                    ? resourceTitle(language)
+                    : panel === "workload"
+                      ? workloadTitle(language)
+                      : panel === "leveling"
+                        ? levelingTitle(language)
+                        : panel === "baseline"
+                          ? baselineTitle(language)
+                          : panel === "conflicts"
+                            ? editText.conflicts
+                            : (detailTask?.title ?? tracking.details)}
               </h2>
               <button
                 type="button"
@@ -3241,12 +3452,60 @@ export function PlanView({
             {panel === "conflicts" && (
               <Conflicts wbs={wbs} language={language} />
             )}
+            {panel === "resources" && (
+              <ResourcePanel
+                plan={plan}
+                store={store}
+                language={language}
+                disabled={disabled}
+                editable={wbs.editable}
+                onSave={wbs.saveResources}
+                onDirty={changeSettingsDirty}
+              />
+            )}
             {panel === "task" && !detailTask && (
               <p className="secondary">
                 {selectedCount > 1
                   ? editText.selected(selectedCount)
                   : editText.selectForDetails}
               </p>
+            )}
+            {panel === "workload" && workload && (
+              <Workload
+                result={workload}
+                plan={plan}
+                language={language}
+                onTask={openDetail}
+              />
+            )}
+            {panel === "leveling" && (
+              <LevelingPanel
+                plan={plan}
+                language={language}
+                clean={wbs.cleanTasks}
+                editable={!cannotReview && !applyDialogOpen}
+                pending={Boolean(wbs.draft.pendingLeveling)}
+                queue={wbs.queueLeveling}
+                cancel={wbs.cancelLeveling}
+              />
+            )}
+            {panel === "baseline" && (
+              <BaselinePanel
+                plan={plan}
+                current={new Map(planRows.map(({ task }) => [task.id, task]))}
+                store={store}
+                language={language}
+                canSave={
+                  wbs.editable &&
+                  wbs.cleanTasks &&
+                  wbs.changeCount === 0 &&
+                  !wbs.rateBlocked
+                }
+                busy={wbs.applying}
+                baseline={baseline}
+                onSelect={setBaseline}
+                onSave={wbs.saveBaseline}
+              />
             )}
             {detailTask && taskPanel(detailTask)}
           </aside>

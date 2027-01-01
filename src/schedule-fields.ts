@@ -25,6 +25,8 @@ export const scheduleProperties = [
   "actualFinish",
   "status",
   "assignees",
+  "resourceAssignments",
+  "effortMinutes",
 ] as const;
 export type ScheduleProperty = (typeof scheduleProperties)[number];
 

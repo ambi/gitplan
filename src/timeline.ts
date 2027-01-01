@@ -19,7 +19,11 @@ function monthStart(day: number, offset = 0) {
 export type Scale = "day" | "week" | "month";
 export const dayWidths: Record<Scale, number> = { day: 42, week: 15, month: 4 };
 
-export function timeline(rows: TaskRow[], today: number) {
+export function timeline(
+  rows: TaskRow[],
+  today: number,
+  comparison: Iterable<{ start?: string; finish?: string }> = [],
+) {
   const bars = new Map<
     string,
     { start: number; finish: number; row: number }
@@ -38,6 +42,12 @@ export function timeline(rows: TaskRow[], today: number) {
     last = Math.max(last, finish);
     firstTask = Math.min(firstTask, start);
   });
+  for (const { start, finish } of comparison) {
+    if (start && finish && finish >= start) {
+      first = Math.min(first, dayNumber(start));
+      last = Math.max(last, dayNumber(finish));
+    }
+  }
 
   const arrows = rows.flatMap(({ task }) => {
     const to = bars.get(task.id);

@@ -1,4 +1,5 @@
 import type { DateStyle } from "./dates";
+import type { Delays } from "./leveling";
 import type { Task } from "./plan";
 import {
   sameValue,
@@ -224,6 +225,7 @@ export type Draft = {
   conflicts: Conflict[];
   creations: Record<string, Creation>;
   pendingWrite?: Step;
+  pendingLeveling?: { before: Delays; after: Delays; key: string };
 };
 
 export function newDraft(tasks: Task[]): Draft {

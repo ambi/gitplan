@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { Baseline } from "./baseline";
 import {
   loadDraft,
   planStorageKey,
@@ -7,14 +8,27 @@ import {
 } from "./draft-storage";
 import { GitHubError } from "./github";
 import {
+  committedPlanKey,
+  type Delays,
+  scheduleWithLeveling,
+} from "./leveling";
+import {
   hasScheduleFields,
   type Plan,
   type PlanSettings,
   type PlanStore,
+  type ResourceSetup,
   type Task,
 } from "./plan";
-import { calculateSchedule, keepsStoredDates, taskMode } from "./schedule";
-import { scheduleValues } from "./schedule-fields";
+import { decodeAssignments, type ResourceSettings } from "./resources";
+import { effortDuration, withEffortDurations } from "./resource-schedule";
+import {
+  calculateSchedule,
+  hasStarted,
+  keepsStoredDates,
+  taskMode,
+} from "./schedule";
+import { sameValue, scheduleValues } from "./schedule-fields";
 import type { Scale } from "./timeline";
 import {
   type ApplyMode,
@@ -61,19 +75,30 @@ function taskMap(tasks: Draft["tasks"]) {
 function plannedTasks(draft: Draft, plan: Plan) {
   const config = plan.settings?.config;
   const fields = plan.scheduleFields;
+  const tasks = taskMap(draft.tasks);
+  const prepared = withEffortDurations(tasks, plan.resources);
+  const delays = draft.pendingLeveling?.after ?? plan.leveling?.delays;
   const result =
     config?.anchor.date && hasScheduleFields(fields)
-      ? calculateSchedule(taskMap(draft.tasks), config.calendar, config.anchor)
+      ? scheduleWithLeveling(tasks, config, plan.resources, delays)
       : undefined;
   const parents = new Set(draft.tasks.map(({ parent }) => parent));
   return draft.tasks.map((source) => {
+    const calculated = prepared.get(source.id) ?? source;
+    if (source.effortMinutes !== undefined && calculated.mode === "manual")
+      return source;
+    const input =
+      calculated === source
+        ? source
+        : { ...source, duration: calculated.duration };
     const task =
-      !source.status && source.actualFinish && fields?.actualFinish
-        ? { ...source, actualFinish: undefined }
-        : source;
+      !input.status && input.actualFinish && fields?.actualFinish
+        ? { ...input, actualFinish: undefined }
+        : input;
     const dates = result?.dates.get(task.id);
     if (!dates || (keepsStoredDates(task) && !parents.has(task.id)))
       return task;
+    if (delays && hasStarted(task) && !parents.has(task.id)) return task;
     return {
       ...task,
       mode:
@@ -91,7 +116,8 @@ function plannedTasks(draft: Draft, plan: Plan) {
 const desiredChanges = (draft: Draft, plan: Plan) =>
   changesBetween(draft.base, plannedTasks(draft, plan));
 const approvalKey = (draft: Draft, plan: Plan) =>
-  JSON.stringify(
+  JSON.stringify([
+    draft.pendingLeveling,
     desiredChanges(draft, plan).map((change) =>
       change.kind === "order"
         ? [change.kind, change.parent?.id, change.tasks.map(({ id }) => id)]
@@ -107,7 +133,7 @@ const approvalKey = (draft: Draft, plan: Plan) =>
               : undefined,
           ],
     ),
-  );
+  ]);
 
 // Hold changes to shared ordering, hierarchy, and dependencies until all
 // conflicts are resolved. Independent field changes can still be written.
@@ -183,6 +209,11 @@ export function useWbs(opened: Plan, store: PlanStore) {
   const [applying, setApplying] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [rejectedCycle, setRejectedCycle] = useState<string[]>();
+  const [effortSwitch, setEffortSwitch] = useState<{
+    draft: Draft;
+    tasks: Task[];
+    ids: string[];
+  }>();
   const [rateUntil, setRateUntil] = useState(0);
   const [clock, setClock] = useState(Date.now);
   // Temporary task IDs replaced by issue IDs while this view is open.
@@ -362,15 +393,17 @@ export function useWbs(opened: Plan, store: PlanStore) {
 
   const editable = ready && plan.canInitialize;
   const changes = useMemo(() => desiredChanges(draft, plan), [draft, plan]);
+  const changeCount = changes.length + Number(Boolean(draft.pendingLeveling));
   const applyMode = draft.applyMode ?? "manual";
   const reviewing =
-    review !== undefined && changes.length > 0 && draft.conflicts.length === 0;
+    review !== undefined && changeCount > 0 && draft.conflicts.length === 0;
   const discard = useMemo(() => {
     if (!confirmingDiscard) return undefined;
     const discarded = discardDraft(draft);
     const known = new Set(draft.base.map(({ id }) => id));
     return {
       changes: changesBetween(draft.base, draft.tasks),
+      leveling: Boolean(draft.pendingLeveling),
       // Issues that stay in GitHub without being added to the Project.
       created: draft.tasks.filter(
         ({ id, number }) => number > 0 && !known.has(id),
@@ -416,13 +449,63 @@ export function useWbs(opened: Plan, store: PlanStore) {
   }
 
   function edit(action: Edit) {
-    if (!editable || writing.current || latest.current.conflicts.length)
+    if (
+      !editable ||
+      writing.current ||
+      latest.current.conflicts.length ||
+      latest.current.pendingLeveling
+    )
       return false;
     const current = latest.current;
     const tasks = editTasks(current.tasks, action);
     const cycle = newCycle(current.tasks, tasks);
     setRejectedCycle(cycle);
     if (cycle) return false;
+    if (plan.resources) {
+      const resources = plan.resources;
+      const prev = taskMap(current.tasks);
+      const parents = new Set(tasks.map(({ parent }) => parent));
+      const priorParents = new Set(current.tasks.map(({ parent }) => parent));
+      const ids: string[] = [];
+      const next = tasks.map((task) => {
+        const before = prev.get(task.id);
+        if (
+          !before ||
+          before.effortMinutes === undefined ||
+          task.effortMinutes === undefined
+        )
+          return task;
+        const duration = effortDuration(before, resources);
+        if (duration === undefined || priorParents.has(task.id)) return task;
+        const durationChanged =
+          task.duration !== duration &&
+          ((action.kind === "schedule" &&
+            action.id === task.id &&
+            Object.hasOwn(action.patch, "duration")) ||
+            (action.kind === "bulkDuration" &&
+              task.duration !== before.duration));
+        if (
+          !parents.has(task.id) &&
+          effortDuration(task, resources) !== undefined &&
+          !durationChanged
+        )
+          return task;
+        ids.push(task.id);
+        return {
+          ...task,
+          effortMinutes: undefined,
+          duration: durationChanged ? task.duration : duration,
+        };
+      });
+      if (ids.length) {
+        setEffortSwitch({ draft: current, tasks: next, ids });
+        return true;
+      }
+    }
+    return saveEdits(current, tasks);
+  }
+
+  function saveEdits(current: Draft, tasks: Task[]) {
     const next = changeDraft(current, tasks);
     if (next === current) return true;
     setReview(undefined);
@@ -431,9 +514,24 @@ export function useWbs(opened: Plan, store: PlanStore) {
     return true;
   }
 
+  function finishEffortSwitch(confirmed: boolean) {
+    setEffortSwitch(undefined);
+    if (
+      confirmed &&
+      effortSwitch?.draft === latest.current &&
+      !writing.current &&
+      editable
+    )
+      saveEdits(effortSwitch.draft, effortSwitch.tasks);
+  }
+
   function undo(redo: boolean) {
     if (!editable || writing.current || latest.current.conflicts.length) return;
     setReview(undefined);
+    if (latest.current.pendingLeveling) {
+      if (!redo) void commit({ ...latest.current, pendingLeveling: undefined });
+      return;
+    }
     const next = undoDraft(latest.current, redo);
     if (next === latest.current) return;
     void commit(next);
@@ -495,6 +593,112 @@ export function useWbs(opened: Plan, store: PlanStore) {
         setApplying(false);
         setSavingSettings(false);
       }
+    }
+  }
+
+  async function saveResources(
+    reviewed: Plan,
+    change: { preview: ResourceSetup } | { resources: ResourceSettings },
+  ) {
+    const signal = lifetime.current?.signal;
+    const account = opened.viewerId;
+    if (!signal || !account || signal.aborted || !editable || writing.current)
+      return false;
+    writing.current = true;
+    setApplying(true);
+    setSavingSettings(true);
+    setProblem(undefined);
+    try {
+      await refresh.current;
+      await waitForWrite(account, signal);
+      if ("preview" in change) {
+        const remote = await store.enableResources(
+          reviewed,
+          change.preview,
+          signal,
+        );
+        signal.throwIfAborted();
+        if (remote.viewerId !== account) throw new GitHubError("permissions");
+        setPlan(remote);
+        await commit(mergeRemoteDraft(latest.current, snapshot(remote)));
+      } else {
+        const resources = await store.writeResources(
+          reviewed,
+          change.resources,
+          signal,
+        );
+        signal.throwIfAborted();
+        setPlan((current) => ({ ...current, resources }));
+      }
+      setReview(undefined);
+      return true;
+    } catch (error) {
+      if (!signal.aborted) {
+        recordRate(error);
+        setProblem(failure(error));
+      }
+      return false;
+    } finally {
+      writing.current = false;
+      if (!signal.aborted) {
+        setApplying(false);
+        setSavingSettings(false);
+      }
+    }
+  }
+
+  function queueLeveling(after: Delays, key: string) {
+    if (
+      !editable ||
+      writing.current ||
+      latest.current.conflicts.length ||
+      changesBetween(latest.current.base, latest.current.tasks).length
+    )
+      return false;
+    const before = plan.leveling?.delays ?? {};
+    setAutoAt(undefined);
+    setReview(undefined);
+    setProblem(undefined);
+    void commit({
+      ...latest.current,
+      pendingLeveling: sameValue(before, after)
+        ? undefined
+        : { before, after, key },
+    });
+    return true;
+  }
+
+  async function saveBaseline(preview: Baseline, key: string) {
+    const signal = lifetime.current?.signal;
+    const account = opened.viewerId;
+    if (
+      !editable ||
+      !signal ||
+      !account ||
+      signal.aborted ||
+      writing.current ||
+      latest.current.pendingLeveling ||
+      latest.current.pendingWrite ||
+      desiredChanges(latest.current, plan).length ||
+      latest.current.conflicts.length
+    )
+      return undefined;
+    writing.current = true;
+    setApplying(true);
+    setProblem(undefined);
+    try {
+      await refresh.current;
+      await waitForWrite(account, signal);
+      return await store.writeBaseline(plan, preview, key, signal);
+    } catch (error) {
+      if (!signal.aborted) {
+        recordRate(error);
+        setProblem(failure(error));
+      }
+      return undefined;
+    } finally {
+      writing.current = false;
+      if (!signal.aborted) setApplying(false);
     }
   }
 
@@ -569,13 +773,61 @@ export function useWbs(opened: Plan, store: PlanStore) {
       setPlan(remote);
       setSyncProblem(undefined);
       await commit(mergeRemoteDraft(latest.current, snapshot(remote)));
+      const pendingLeveling = latest.current.pendingLeveling;
+      if (
+        pendingLeveling &&
+        (!remote.resources ||
+          (!sameValue(remote.leveling?.delays ?? {}, pendingLeveling.before) &&
+            !sameValue(remote.leveling?.delays ?? {}, pendingLeveling.after)) ||
+          (await committedPlanKey(remote)) !== pendingLeveling.key)
+      ) {
+        setReview(undefined);
+        throw new GitHubError("levelingChanged");
+      }
+      if (remote.resources) {
+        const settings = remote.resources;
+        const before = taskMap(latest.current.base);
+        const parents = new Set(
+          latest.current.tasks.map(({ parent }) => parent),
+        );
+        const invalid = latest.current.tasks.some((task) => {
+          const previousTask = before.get(task.id);
+          const previous = previousTask?.resourceAssignments;
+          if (
+            task.effortMinutes !== undefined &&
+            task.effortMinutes !== previousTask?.effortMinutes &&
+            (parents.has(task.id) ||
+              effortDuration(task, settings) === undefined)
+          )
+            return true;
+          if (
+            task.resourceAssignments === previous ||
+            !task.resourceAssignments
+          )
+            return false;
+          const next = decodeAssignments(task.resourceAssignments, settings);
+          const assigned = decodeAssignments(previous ?? "", settings) ?? [];
+          return (
+            !next ||
+            parents.has(task.id) ||
+            task.duration === 0 ||
+            next.some(
+              ({ resourceId }) =>
+                settings.resources.some(
+                  ({ id, disabled }) => id === resourceId && disabled,
+                ) && !assigned.some(({ resourceId: id }) => id === resourceId),
+            )
+          );
+        });
+        if (invalid) throw new GitHubError("resourceSettings");
+      }
       if (!automatic && latest.current.conflicts.length) {
         setReview(undefined);
         return;
       }
       if (!automatic && review !== approvalKey(latest.current, remote)) {
         setReview(
-          desiredChanges(latest.current, remote).length
+          pendingLeveling || desiredChanges(latest.current, remote).length
             ? approvalKey(latest.current, remote)
             : undefined,
         );
@@ -589,10 +841,23 @@ export function useWbs(opened: Plan, store: PlanStore) {
       }
 
       setReview(undefined);
+      let target = remote;
+      if (pendingLeveling) {
+        await waitForWrite(account, signal);
+        const leveling = await store.writeLeveling(
+          remote,
+          pendingLeveling.after,
+          signal,
+        );
+        signal.throwIfAborted();
+        target = { ...remote, leveling };
+        setPlan(target);
+        await commit({ ...latest.current, pendingLeveling: undefined });
+      }
       const approved = latest.current;
       const hasConflicts = approved.conflicts.length > 0;
       if (!hasConflicts) {
-        await commit({ ...approved, tasks: plannedTasks(approved, remote) });
+        await commit({ ...approved, tasks: plannedTasks(approved, target) });
       }
       for (const task of hasConflicts ? [] : latest.current.tasks) {
         if (task.number > 0) continue;
@@ -694,10 +959,12 @@ export function useWbs(opened: Plan, store: PlanStore) {
     if (
       autoAt === undefined ||
       applyMode !== "automatic" ||
+      draft.pendingLeveling ||
       !editable ||
       applying ||
       reviewing ||
       confirmingDiscard ||
+      effortSwitch ||
       clock < rateUntil
     )
       return;
@@ -726,6 +993,11 @@ export function useWbs(opened: Plan, store: PlanStore) {
     applying,
     savingSettings,
     changes,
+    changeCount,
+    cleanTasks:
+      !draft.pendingWrite &&
+      !draft.conflicts.length &&
+      !changesBetween(draft.base, draft.tasks).length,
     problem,
     syncProblem,
     reviewing,
@@ -761,6 +1033,17 @@ export function useWbs(opened: Plan, store: PlanStore) {
     choose,
     chooseAutomaticDates,
     saveCalendar,
+    saveResources,
+    queueLeveling,
+    saveBaseline,
+    cancelLeveling: () => {
+      if (!writing.current && latest.current.pendingLeveling) {
+        setReview(undefined);
+        void commit({ ...latest.current, pendingLeveling: undefined });
+      }
+    },
+    effortSwitch: effortSwitch?.ids,
+    finishEffortSwitch,
     rejectedCycle,
     dismissCycle: () => setRejectedCycle(undefined),
   };
