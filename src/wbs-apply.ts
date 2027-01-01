@@ -269,6 +269,8 @@ export function nextTaskWrite(
     "deadline",
     "progress",
     "actualFinish",
+    "resourceAssignments",
+    "effortMinutes",
   ] as const;
   const identities = new Map([...original, ...desired]);
   const changesIssueStatus = (task: Task) =>
@@ -325,6 +327,7 @@ function projectFieldValue(
   switch (key) {
     case "duration":
     case "progress":
+    case "effortMinutes":
       return task[key] === undefined ? undefined : { number: task[key] };
     case "mode": {
       if (!task.mode) return undefined;
@@ -340,6 +343,7 @@ function projectFieldValue(
       return task[key] ? { date: task[key] } : undefined;
     case "dependencyText":
     case "constraintText":
+    case "resourceAssignments":
       return task[key] ? { text: task[key] } : undefined;
   }
 }
@@ -369,6 +373,8 @@ export function writtenTasks(
           actualFinish: undefined,
           status: undefined,
           assignees: undefined,
+          resourceAssignments: undefined,
+          effortMinutes: undefined,
           itemId: added?.itemId,
           parent: added?.parent,
           title: added?.title ?? task.title,

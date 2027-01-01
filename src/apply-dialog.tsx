@@ -51,6 +51,9 @@ function ChangeTable({
     actualFinish: tracking.actualFinish,
     status: text.status,
     assignees: tracking.assignees,
+    resourceAssignments:
+      language === "ja" ? "リソースの割り当て" : "Resource assignments",
+    effortMinutes: language === "ja" ? "工数（分）" : "Effort (minutes)",
   };
   function value(field: DiffField, task?: Task) {
     if (!task) return "—";
@@ -188,6 +191,13 @@ export function ApplyDialog({
         {discarding ? text.discardTitle : text.preview}
       </h3>
       {!discarding && <p>{text.target(title, number)}</p>}
+      {wbs.draft.pendingLeveling && (
+        <p>
+          {language === "ja"
+            ? "平準化の遅延を設定用リポジトリに保存します。"
+            : "Save the leveling delays in the settings repository."}
+        </p>
+      )}
       {wbs.problem && (
         <p className="notice error" role="alert">
           {applyProblem({ wbs, language })}
@@ -244,7 +254,9 @@ export function ApplyDialog({
           <button
             type="button"
             className="danger"
-            disabled={wbs.applying || !discard.changes.length}
+            disabled={
+              wbs.applying || (!discard.changes.length && !discard.leveling)
+            }
             onClick={() => void wbs.discardChanges()}
           >
             {text.discardConfirm}

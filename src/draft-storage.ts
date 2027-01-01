@@ -76,6 +76,7 @@ export async function loadPlanCache(viewerId: string, projectId: string) {
 }
 
 export function savePlanCache(plan: Plan) {
-  if (!plan.viewerId) return Promise.resolve();
+  if (!plan.viewerId || plan.settings?.config.version === 2)
+    return Promise.resolve();
   return save("plans", planStorageKey(plan.viewerId, plan.project.id), plan);
 }

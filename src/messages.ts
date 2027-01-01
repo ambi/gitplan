@@ -97,6 +97,15 @@ const ja = {
       "必要なフィールドを追加すると Project のフィールド数の上限を超えます。",
     config:
       "Project README の設定先か、共有設定ファイルの内容を確認してください。",
+    resourceSettings: "リソース設定またはタスクの割り当てを確認してください。",
+    planningVisibility:
+      "保存先の公開範囲とタスクの閲覧範囲を確認してください。非公開のタスクを含む計画データは公開リポジトリに保存できません。",
+    levelingChanged:
+      "平準化の確認後に計画が変わりました。平準化を開いて新しい案を確認してください。",
+    baselineChanged:
+      "ベースラインの確認後に計画が変わりました。プランを読み直して保存内容を確認してください。",
+    resourceVisibility:
+      "設定用リポジトリの公開範囲を確認してください。人員と休暇は公開リポジトリに保存できません。",
     setupChanged:
       "確認後に Project または設定ファイルが変わりました。開き直して変更内容を確認してください。",
     creationUncertain:
@@ -210,6 +219,15 @@ const en: typeof ja = {
       "Adding the required fields would exceed the project’s field limit.",
     config:
       "Check the settings location in the project README and the contents of the shared settings file.",
+    resourceSettings: "Check the resource settings and task assignments.",
+    planningVisibility:
+      "Check repository and task visibility. Plan data containing private tasks cannot be saved in a public repository.",
+    levelingChanged:
+      "The plan changed after preview. Open resource leveling and review a new proposal.",
+    baselineChanged:
+      "The plan changed after preview. Reload the plan and review what will be saved.",
+    resourceVisibility:
+      "Check the settings repository visibility. People and time off cannot be saved in a public repository.",
     setupChanged:
       "The project or settings file changed after preview. Open the project again and review the changes.",
     creationUncertain:

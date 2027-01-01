@@ -1,4 +1,6 @@
+import { baselineId, captureBaseline, parseBaseline } from "./baseline";
 import { isDate } from "./dates";
+import { committedPlanKey, parseLeveling } from "./leveling";
 import {
   type Assignee,
   type IssueIdentity,
@@ -9,13 +11,19 @@ import {
   type PlanStore,
   plannedDateNames,
   type Project,
+  type ResourceSetup,
   type ScheduleField,
   type SetupField,
   type SetupPreview,
   type Task,
   type TaskWrite,
 } from "./plan";
-import { decodeConstraints, decodeDependencies } from "./schedule-fields";
+import { parseResources } from "./resources";
+import {
+  decodeConstraints,
+  decodeDependencies,
+  sameValue,
+} from "./schedule-fields";
 
 type Failure =
   | "token"
@@ -30,6 +38,11 @@ type Failure =
   | "fieldConflict"
   | "fieldLimit"
   | "config"
+  | "resourceVisibility"
+  | "resourceSettings"
+  | "planningVisibility"
+  | "levelingChanged"
+  | "baselineChanged"
   | "setupChanged"
   | "writeRejected"
   | "creationUncertain";
@@ -64,6 +77,8 @@ type IssueItem = {
   deadline?: { date?: string } | null;
   actualFinish?: { date?: string } | null;
   progress?: { number?: number } | null;
+  resourceAssignments?: { text?: string } | null;
+  effortMinutes?: { number?: number } | null;
   content?: {
     __typename: string;
     id: string;
@@ -74,7 +89,7 @@ type IssueItem = {
     closedAt?: string | null;
     assignees?: { nodes: (Assignee | null)[] };
     number: number;
-    repository: { nameWithOwner: string };
+    repository: { nameWithOwner: string; isPrivate?: boolean };
     parent: { id: string } | null;
     blockedBy: {
       nodes: ({
@@ -86,7 +101,11 @@ type IssueItem = {
   } | null;
 };
 
-type GraphQLError = { type?: string; message?: string };
+type GraphQLError = {
+  type?: string;
+  message?: string;
+  path?: (string | number)[];
+};
 type Envelope<T> = { data?: T; errors?: GraphQLError[] };
 
 const projectFields = `
@@ -113,7 +132,8 @@ const projectItems = `
   query ProjectItems(
     $id: ID!, $after: String, $start: String!, $finish: String!, $duration: String!,
     $mode: String!, $dependencyText: String!, $constraintText: String!,
-    $deadline: String!, $actualFinish: String!, $progress: String!
+    $deadline: String!, $actualFinish: String!, $progress: String!,
+    $resourceAssignments: String!, $effortMinutes: String!, $r2: Boolean!
   ) {
     node(id: $id) {
       ... on ProjectV2 {
@@ -135,6 +155,8 @@ const projectItems = `
             deadline: fieldValueByName(name: $deadline) { ... on ProjectV2ItemFieldDateValue { date } }
             actualFinish: fieldValueByName(name: $actualFinish) { ... on ProjectV2ItemFieldDateValue { date } }
             progress: fieldValueByName(name: $progress) { ... on ProjectV2ItemFieldNumberValue { number } }
+            resourceAssignments: fieldValueByName(name: $resourceAssignments) @include(if: $r2) { ... on ProjectV2ItemFieldTextValue { text } }
+            effortMinutes: fieldValueByName(name: $effortMinutes) @include(if: $r2) { ... on ProjectV2ItemFieldNumberValue { number } }
             content {
               __typename
               ... on Issue {
@@ -146,7 +168,7 @@ const projectItems = `
                 stateReason
                 closedAt
                 assignees(first: 10) { nodes { id login } }
-                repository { nameWithOwner }
+                repository { nameWithOwner isPrivate @include(if: $r2) }
                 parent { id }
                 blockedBy(first: 50) { nodes { id number repository { nameWithOwner } } }
               }
@@ -181,6 +203,16 @@ const taskFields: readonly (SetupField & { legacy: string })[] = [
   { name: "Actual Finish", dataType: "DATE", legacy: "GP Actual Finish" },
 ];
 
+const resourceField = {
+  name: "GitPlan Resource Assignments",
+  dataType: "TEXT",
+} as const;
+const effortField = {
+  name: "GitPlan Effort (minutes)",
+  dataType: "NUMBER",
+} as const;
+const resourceFields = [resourceField, effortField];
+
 const reservedDateNames = new Set(
   taskFields
     .filter(({ dataType }) => dataType === "DATE")
@@ -212,6 +244,7 @@ const settingsRepository = `
     repository(owner: $owner, name: $name) {
       nameWithOwner
       viewerPermission
+      visibility
       defaultBranchRef { name target { oid } }
     }
   }
@@ -242,6 +275,7 @@ type ProjectSetup = {
 type Repository = {
   nameWithOwner: string;
   viewerPermission: string | null;
+  visibility?: ResourceSetup["visibility"];
   defaultBranchRef: {
     name: string;
     target: { oid: string };
@@ -253,6 +287,13 @@ const repositoryPattern = /^[a-z0-9-]+\/[a-z0-9_.-]+$/i;
 function settingsPath(project: Project) {
   return `.gitplan/${encodeURIComponent(project.id)}/plan.json`;
 }
+
+const resourcesPath = (project: Project) =>
+  settingsPath(project).replace(/plan\.json$/, "resources.json");
+const levelingPath = (project: Project) =>
+  settingsPath(project).replace(/plan\.json$/, "leveling.json");
+const baselinePath = (project: Project) =>
+  settingsPath(project).replace(/plan\.json$/, "baselines");
 
 export function settingsLocation({
   project,
@@ -296,7 +337,7 @@ function parseSettings(contents: string, projectId: string): PlanSettings {
   }
   const { calendar, anchor, defaultRepository, dateFields } = settings ?? {};
   if (
-    settings?.version !== 1 ||
+    (settings?.version !== 1 && settings?.version !== 2) ||
     settings.projectId !== projectId ||
     !defaultRepository ||
     typeof defaultRepository !== "string" ||
@@ -325,7 +366,7 @@ function parseSettings(contents: string, projectId: string): PlanSettings {
   }
   return {
     ...settings,
-    version: 1,
+    version: settings.version,
     projectId,
     calendar,
     anchor,
@@ -602,6 +643,7 @@ export function createGitHubStore(
     signal?: AbortSignal,
     step?: SetupStep,
     field?: string,
+    allowMissingIssueNodes = false,
   ): Promise<T> {
     let response: Response;
     let body: Envelope<T> | null;
@@ -625,7 +667,25 @@ export function createGitHubStore(
     } catch {
       throw new GitHubError("network", undefined, step, field);
     }
-    if (!response.ok || body?.errors?.length || !body?.data) {
+    const nodes = allowMissingIssueNodes
+      ? (body?.data as { nodes?: unknown[] } | undefined)?.nodes
+      : undefined;
+    const errors = body?.errors ?? [];
+    const missingNodesOnly =
+      Array.isArray(nodes) &&
+      errors.every(
+        ({ type, path }) =>
+          (type === "NOT_FOUND" || type === "FORBIDDEN") &&
+          path?.length === 2 &&
+          path[0] === "nodes" &&
+          typeof path[1] === "number" &&
+          nodes[path[1]] === null,
+      );
+    if (
+      !response.ok ||
+      (errors.length > 0 && !missingNodesOnly) ||
+      !body?.data
+    ) {
       const error = failure(response, body?.errors ?? []);
       if (!step) throw error;
       const kind =
@@ -682,29 +742,40 @@ export function createGitHubStore(
     if (!repo) throw new GitHubError("permissions");
     const branch = repo.defaultBranchRef;
     if (!branch?.target.oid) throw new GitHubError("emptyRepository");
-    // GitHub reports a missing Commit.file as a GraphQL error. Repository.object
-    // returns null and resolves the path at the same commit we use for writes.
+    return {
+      repository: repo.nameWithOwner,
+      permission: repo.viewerPermission,
+      visibility: repo.visibility,
+      branch: branch.name,
+      head: branch.target.oid,
+      contents: await readFile(
+        repo.nameWithOwner,
+        branch.target.oid,
+        path,
+        signal,
+      ),
+    };
+  }
+
+  // Repository.object resolves a missing path to null and reads at a known revision.
+  async function readFile(
+    repository: string,
+    head: string,
+    path: string,
+    signal?: AbortSignal,
+  ) {
+    const [owner, name] = repository.split("/");
     const { repository: files } = await request<{
       repository: {
         object: { text?: string | null; isTruncated?: boolean } | null;
       } | null;
-    }>(
-      settingsFile,
-      { owner, name, expression: `${branch.target.oid}:${path}` },
-      signal,
-    );
+    }>(settingsFile, { owner, name, expression: `${head}:${path}` }, signal);
     if (!files) throw new GitHubError("permissions");
     const file = files.object;
     if (file && (typeof file.text !== "string" || file.isTruncated)) {
       throw new GitHubError("config");
     }
-    return {
-      repository: repo.nameWithOwner,
-      permission: repo.viewerPermission,
-      branch: branch.name,
-      head: branch.target.oid,
-      contents: file?.text ?? null,
-    };
+    return file?.text ?? null;
   }
 
   async function inspectSetup(
@@ -789,6 +860,7 @@ export function createGitHubStore(
     contents: string,
     headline: string,
     signal?: AbortSignal,
+    additions: { path: string; contents: string }[] = [],
   ) {
     await request(
       `mutation SavePlanSettings($input: CreateCommitOnBranchInput!) {
@@ -803,16 +875,16 @@ export function createGitHubStore(
           expectedHeadOid: storage.head,
           message: { headline },
           fileChanges: {
-            additions: [
-              {
+            additions: [{ path, contents }, ...additions].map(
+              ({ path, contents }) => ({
                 path,
                 contents: btoa(
                   Array.from(new TextEncoder().encode(contents), (byte) =>
                     String.fromCharCode(byte),
                   ).join(""),
                 ),
-              },
-            ],
+              }),
+            ),
           },
         },
       },
@@ -821,7 +893,126 @@ export function createGitHubStore(
     );
   }
 
-  return {
+  async function createField(
+    project: Project,
+    field: SetupField,
+    signal?: AbortSignal,
+  ) {
+    await request(
+      `mutation AddPlanField($input: CreateProjectV2FieldInput!) {
+        createProjectV2Field(input: $input) { projectV2Field { ... on ProjectV2FieldCommon { name } } }
+      }`,
+      {
+        input: {
+          projectId: project.id,
+          name: field.name,
+          dataType: field.dataType,
+          singleSelectOptions: field.options?.map((name) => ({
+            name,
+            description: "",
+            color: "GRAY",
+          })),
+        },
+      },
+      signal,
+      "field",
+      field.name,
+    );
+  }
+
+  async function inspectResources(plan: Plan, signal?: AbortSignal) {
+    if (!plan.viewerId || !plan.settings) throw new GitHubError("config");
+    const path = settingsPath(plan.project);
+    const [snapshot, storage] = await Promise.all([
+      readProjectSetup(plan.project, signal),
+      readSettingsRepository(plan.settings.repository, path, signal),
+    ]);
+    if (
+      snapshot.viewerId !== plan.viewerId ||
+      !snapshot.viewerCanUpdate ||
+      linkedRepository(snapshot.readme, path)?.toLowerCase() !==
+        storage.repository.toLowerCase()
+    )
+      throw new GitHubError("projectWrite");
+    if (!["ADMIN", "MAINTAIN", "WRITE"].includes(storage.permission ?? ""))
+      throw new GitHubError("repositoryWrite");
+    if (
+      storage.visibility !== "PRIVATE" &&
+      storage.visibility !== "PUBLIC" &&
+      storage.visibility !== "INTERNAL"
+    )
+      throw new GitHubError("resourceVisibility");
+    if (storage.contents === null) throw new GitHubError("config");
+    const config = parseSettings(storage.contents, plan.project.id);
+    const preview: ResourceSetup = {
+      repository: storage.repository,
+      branch: storage.branch,
+      path: resourcesPath(plan.project),
+      visibility: storage.visibility,
+      fields: missingFields(snapshot.fields, resourceFields),
+    };
+    return { storage, config, preview };
+  }
+
+  async function readBaselineStorage(plan: Plan, signal?: AbortSignal) {
+    if (!plan.settings || !plan.viewerId) throw new GitHubError("config");
+    const path = settingsPath(plan.project);
+    const { readme, viewerId } = await readProjectSetup(plan.project, signal);
+    if (
+      viewerId !== plan.viewerId ||
+      linkedRepository(readme, path)?.toLowerCase() !==
+        plan.settings.repository.toLowerCase()
+    )
+      throw new GitHubError("permissions");
+    const storage = await readSettingsRepository(
+      plan.settings.repository,
+      path,
+      signal,
+    );
+    if (
+      storage.contents === null ||
+      parseSettings(storage.contents, plan.project.id).version !== 2
+    )
+      throw new GitHubError("config");
+    return storage;
+  }
+
+  async function accessibleIssues(
+    viewerId: string,
+    ids: string[],
+    signal?: AbortSignal,
+  ) {
+    const batches: string[][] = [];
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      batches.push(ids.slice(offset, offset + 100));
+    }
+    const allowed = await Promise.all(
+      batches.map(async (batch) => {
+        const { viewer, nodes } = await request<{
+          viewer: { id: string } | null;
+          nodes: ({ id: string } | null)[];
+        }>(
+          `query CachedIssueAccess($ids: [ID!]!) {
+          viewer { id }
+          nodes(ids: $ids) { ... on Issue { id } }
+        }`,
+          { ids: batch },
+          signal,
+          undefined,
+          undefined,
+          true,
+        );
+        if (viewer?.id !== viewerId) return [];
+        const requested = new Set(batch);
+        return nodes.flatMap((node) =>
+          node && requested.has(node.id) ? [node.id] : [],
+        );
+      }),
+    );
+    return new Set(allowed.flat());
+  }
+
+  const store: PlanStore = {
     async listProjects(organization, signal) {
       type Owner = { id: string; projectsV2: Page<Project> };
       let identity: { viewerId: string; ownerId: string } | undefined;
@@ -853,30 +1044,8 @@ export function createGitHubStore(
     },
 
     async verifyIssueAccess(viewerId, ids, signal) {
-      const batches = Array.from(
-        { length: Math.ceil(ids.length / 100) },
-        (_, index) => ids.slice(index * 100, index * 100 + 100),
-      );
-      const allowed = await Promise.all(
-        batches.map(async (batch) => {
-          const { viewer, nodes } = await request<{
-            viewer: { id: string } | null;
-            nodes: ({ id: string } | null)[];
-          }>(
-            `query CachedIssueAccess($ids: [ID!]!) {
-              viewer { id }
-              nodes(ids: $ids) { ... on Issue { id } }
-            }`,
-            { ids: batch },
-            signal,
-          );
-          const visible = new Set(nodes.map((node) => node?.id));
-          return (
-            viewer?.id === viewerId && batch.every((id) => visible.has(id))
-          );
-        }),
-      );
-      return allowed.every(Boolean);
+      const allowed = await accessibleIssues(viewerId, ids, signal);
+      return ids.every((id) => allowed.has(id));
     },
 
     async readPlan(project, signal, onAccess) {
@@ -890,6 +1059,8 @@ export function createGitHubStore(
         )
         .map(({ name }) => name);
       let settings: { repository: string; config: PlanSettings } | undefined;
+      let resources: Plan["resources"];
+      let leveling: Plan["leveling"];
       if (repository) {
         const stored = await readSettingsRepository(repository, path, signal);
         if (stored.contents === null) throw new GitHubError("config");
@@ -897,8 +1068,32 @@ export function createGitHubStore(
           repository: stored.repository,
           config: parseSettings(stored.contents, project.id),
         };
+        if (settings.config.version === 2) {
+          const file = await readFile(
+            stored.repository,
+            stored.head,
+            resourcesPath(project),
+            signal,
+          );
+          resources = file ? parseResources(file, project.id) : undefined;
+          if (
+            missingFields(snapshot.fields, resourceFields).length ||
+            !resources
+          )
+            throw new GitHubError("resourceSettings");
+          const saved = await readFile(
+            stored.repository,
+            stored.head,
+            levelingPath(project),
+            signal,
+          );
+          if (saved !== null) {
+            leveling = parseLeveling(saved, project.id);
+            if (!leveling) throw new GitHubError("config");
+          }
+        }
       }
-      if (snapshot.viewerId)
+      if (snapshot.viewerId && settings?.config.version !== 2)
         onAccess?.({ viewerId: snapshot.viewerId, settings });
       const dates = settings
         ? (settings.config.dateFields ?? legacyDateNames)
@@ -919,12 +1114,30 @@ export function createGitHubStore(
         progress: "",
         deadline: "",
         actualFinish: "",
+        resourceAssignments: "",
+        effortMinutes: "",
       };
       const scheduleFields: NonNullable<Plan["scheduleFields"]> = {};
       if (settings) {
         const fields = [
           ["start", dates.start, dates.start, "DATE"],
           ["finish", dates.finish, dates.finish, "DATE"],
+          ...(resources
+            ? [
+                [
+                  "resourceAssignments",
+                  resourceField.name,
+                  resourceField.name,
+                  resourceField.dataType,
+                ] as const,
+                [
+                  "effortMinutes",
+                  effortField.name,
+                  effortField.name,
+                  effortField.dataType,
+                ] as const,
+              ]
+            : []),
           ...(
             [
               "dependencyText",
@@ -962,7 +1175,11 @@ export function createGitHubStore(
       const items = await collectPages(async (after) => {
         const data = await request<{
           node?: { items: Page<IssueItem> } | null;
-        }>(projectItems, { id: project.id, after, ...schedulingNames }, signal);
+        }>(
+          projectItems,
+          { id: project.id, after, r2: Boolean(resources), ...schedulingNames },
+          signal,
+        );
         if (!data.node?.items) throw new GitHubError("permissions");
         return data.node.items;
       });
@@ -981,6 +1198,9 @@ export function createGitHubStore(
           title: issue.title,
           number: issue.number,
           repository: issue.repository.nameWithOwner,
+          ...(resources
+            ? { repositoryPrivate: issue.repository.isPrivate }
+            : {}),
           parent: issue.parent?.id,
           ...(issue.bodyText ? { description: issue.bodyText } : {}),
           ...(issue.assignees?.nodes.some(Boolean)
@@ -1041,6 +1261,10 @@ export function createGitHubStore(
             task.predecessorRefs,
           );
           Object.assign(task, decodeConstraints(task.constraintText));
+          if (resources && item.resourceAssignments?.text)
+            task.resourceAssignments = item.resourceAssignments.text;
+          if (resources && typeof item.effortMinutes?.number === "number")
+            task.effortMinutes = item.effortMinutes.number;
         }
         tasks.set(issue.id, task);
       }
@@ -1084,6 +1308,8 @@ export function createGitHubStore(
         availableDateFields,
         hasDrafts: items.some((item) => item.type === "DRAFT_ISSUE"),
         settings,
+        resources,
+        leveling,
         scheduleFields,
       };
     },
@@ -1220,6 +1446,328 @@ export function createGitHubStore(
         .preview;
     },
 
+    async previewResources(plan, signal) {
+      return (await inspectResources(plan, signal)).preview;
+    },
+
+    async enableResources(plan, approved, signal) {
+      const { config, preview } = await inspectResources(plan, signal);
+      if (
+        preview.repository !== approved.repository ||
+        preview.branch !== approved.branch ||
+        preview.visibility !== approved.visibility ||
+        preview.fields.some(
+          ({ name }) => !approved.fields.some((field) => field.name === name),
+        )
+      )
+        throw new GitHubError("setupChanged");
+      if (config.version === 1) {
+        for (const field of preview.fields)
+          await createField(plan.project, field, signal);
+        const latest = await inspectResources(plan, signal);
+        if (
+          latest.preview.fields.length ||
+          latest.preview.branch !== approved.branch ||
+          latest.preview.repository !== approved.repository ||
+          latest.preview.visibility !== approved.visibility
+        )
+          throw new GitHubError("setupChanged");
+        if (latest.config.version === 1) {
+          const { storage } = latest;
+          const prior = await readFile(
+            storage.repository,
+            storage.head,
+            preview.path,
+            signal,
+          );
+          const initial = {
+            version: 1,
+            projectId: plan.project.id,
+            dayMinutes: 480,
+            resources: [],
+          };
+          if (
+            prior !== null &&
+            !sameValue(parseResources(prior, plan.project.id), initial)
+          )
+            throw new GitHubError("resourceSettings");
+          await saveSettings(
+            storage,
+            settingsPath(plan.project),
+            `${JSON.stringify({ ...latest.config, version: 2 }, null, 2)}\n`,
+            "Enable GitPlan resource management",
+            signal,
+            prior === null
+              ? [
+                  {
+                    path: preview.path,
+                    contents: `${JSON.stringify(initial, null, 2)}\n`,
+                  },
+                ]
+              : [],
+          );
+        }
+      }
+      return store.readPlan(plan.project, signal);
+    },
+
+    async writeResources(plan, input, signal) {
+      const { storage, config, preview } = await inspectResources(plan, signal);
+      const next = parseResources(JSON.stringify(input), plan.project.id);
+      const file = await readFile(
+        storage.repository,
+        storage.head,
+        preview.path,
+        signal,
+      );
+      const current =
+        file === null ? undefined : parseResources(file, plan.project.id);
+      if (config.version !== 2 || preview.fields.length || !current || !next)
+        throw new GitHubError("resourceSettings");
+      if (
+        preview.visibility === "PUBLIC" &&
+        next.resources.some(({ kind }) => kind === "person")
+      )
+        throw new GitHubError("resourceVisibility");
+      if (sameValue(current, next)) return current;
+      if (!sameValue(plan.resources, current))
+        throw new GitHubError("setupChanged");
+      if (
+        current.resources.some(
+          ({ id, kind }) =>
+            !next.resources.some(
+              (entry) => entry.id === id && entry.kind === kind,
+            ),
+        )
+      )
+        throw new GitHubError("resourceSettings");
+      await saveSettings(
+        storage,
+        preview.path,
+        `${JSON.stringify(next, null, 2)}\n`,
+        "Update GitPlan resources",
+        signal,
+      );
+      return next;
+    },
+
+    async writeLeveling(plan, delays, signal) {
+      const { storage, config, preview } = await inspectResources(plan, signal);
+      if (
+        config.version !== 2 ||
+        preview.fields.length ||
+        !sameValue(config, plan.settings?.config)
+      )
+        throw new GitHubError("levelingChanged");
+      if (
+        preview.visibility === "PUBLIC" &&
+        [...plan.tasks.values()].some(
+          (task) => task.repositoryPrivate !== false,
+        )
+      )
+        throw new GitHubError("planningVisibility");
+      const resourceFile = await readFile(
+        storage.repository,
+        storage.head,
+        preview.path,
+        signal,
+      );
+      if (
+        resourceFile === null ||
+        !sameValue(
+          parseResources(resourceFile, plan.project.id),
+          plan.resources,
+        )
+      )
+        throw new GitHubError("levelingChanged");
+      const path = levelingPath(plan.project);
+      const file = await readFile(
+        storage.repository,
+        storage.head,
+        path,
+        signal,
+      );
+      const current =
+        file === null ? undefined : parseLeveling(file, plan.project.id);
+      if (file !== null && !current) throw new GitHubError("config");
+      if (current && sameValue(current.delays, delays)) return current;
+      if (!sameValue(current, plan.leveling))
+        throw new GitHubError("levelingChanged");
+      const next = parseLeveling(
+        JSON.stringify({
+          version: 1,
+          projectId: plan.project.id,
+          delays,
+          previous: current?.delays ?? {},
+        }),
+        plan.project.id,
+      );
+      if (!next) throw new GitHubError("config");
+      await saveSettings(
+        storage,
+        path,
+        `${JSON.stringify(next, null, 2)}\n`,
+        "Save GitPlan resource leveling",
+        signal,
+      );
+      return next;
+    },
+
+    async listBaselines(plan, signal) {
+      const storage = await readBaselineStorage(plan, signal);
+      const path = baselinePath(plan.project);
+      const [owner, name] = storage.repository.split("/");
+      const { repository } = await request<{
+        repository: {
+          object: {
+            __typename: string;
+            entries?: { name: string; type: string }[];
+          } | null;
+        } | null;
+      }>(
+        `query BaselineDirectory($owner: String!, $name: String!, $expression: String!) {
+          repository(owner: $owner, name: $name) {
+            object(expression: $expression) {
+              __typename
+              ... on Tree { entries { name type } }
+            }
+          }
+        }`,
+        { owner, name, expression: `${storage.head}:${path}` },
+        signal,
+      );
+      if (!repository) throw new GitHubError("permissions");
+      if (repository.object === null) return [];
+      if (repository.object.__typename !== "Tree" || !repository.object.entries)
+        throw new GitHubError("config");
+      const baselines = [];
+      for (const entry of repository.object.entries) {
+        const id = entry.name.endsWith(".json") ? entry.name.slice(0, -5) : "";
+        if (entry.type !== "blob" || !baselineId.test(id)) continue;
+        const text = await readFile(
+          storage.repository,
+          storage.head,
+          `${path}/${id}.json`,
+          signal,
+        );
+        const record = text && parseBaseline(text, plan.project.id, id);
+        if (!record) throw new GitHubError("config");
+        baselines.push({ id, name: record.name, savedAt: record.savedAt });
+      }
+      return baselines.sort(
+        (a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt),
+      );
+    },
+
+    async readBaseline(plan, id, signal) {
+      if (!baselineId.test(id) || !plan.viewerId)
+        throw new GitHubError("config");
+      const storage = await readBaselineStorage(plan, signal);
+      const text = await readFile(
+        storage.repository,
+        storage.head,
+        `${baselinePath(plan.project)}/${id}.json`,
+        signal,
+      );
+      const record = text && parseBaseline(text, plan.project.id, id);
+      if (!record) throw new GitHubError("config");
+      const allowed = await accessibleIssues(
+        plan.viewerId,
+        record.tasks.map(({ id }) => id),
+        signal,
+      );
+      return {
+        ...record,
+        tasks: record.tasks
+          .filter(({ id }) => allowed.has(id))
+          .map((task) =>
+            task.parent && !allowed.has(task.parent)
+              ? { ...task, parent: undefined }
+              : task,
+          ),
+      };
+    },
+
+    async writeBaseline(plan, preview, key, signal) {
+      const remote = await store.readPlan(plan.project, signal);
+      if (
+        !remote.viewerId ||
+        remote.viewerId !== plan.viewerId ||
+        !remote.canInitialize
+      )
+        throw new GitHubError("projectWrite");
+      const current = captureBaseline(
+        remote,
+        preview.id,
+        preview.name,
+        preview.savedAt,
+      );
+      if (
+        !current ||
+        (await committedPlanKey(remote)) !== key ||
+        !sameValue(remote.leveling, plan.leveling) ||
+        !sameValue(preview, current)
+      )
+        throw new GitHubError("baselineChanged");
+      const {
+        storage,
+        config,
+        preview: location,
+      } = await inspectResources(remote, signal);
+      if (
+        location.visibility === "PUBLIC" &&
+        [...remote.tasks.values()].some(
+          (task) => task.repositoryPrivate !== false,
+        )
+      )
+        throw new GitHubError("planningVisibility");
+      const [resourceFile, levelingFile] = await Promise.all([
+        readFile(storage.repository, storage.head, location.path, signal),
+        readFile(
+          storage.repository,
+          storage.head,
+          levelingPath(plan.project),
+          signal,
+        ),
+      ]);
+      if (
+        !sameValue(config, remote.settings?.config) ||
+        !sameValue(
+          resourceFile
+            ? parseResources(resourceFile, plan.project.id)
+            : undefined,
+          remote.resources,
+        ) ||
+        !sameValue(
+          levelingFile === null
+            ? undefined
+            : parseLeveling(levelingFile, plan.project.id),
+          remote.leveling,
+        )
+      )
+        throw new GitHubError("baselineChanged");
+      const path = `${baselinePath(plan.project)}/${current.id}.json`;
+      const prior = await readFile(
+        storage.repository,
+        storage.head,
+        path,
+        signal,
+      );
+      if (prior === null)
+        await saveSettings(
+          storage,
+          path,
+          `${JSON.stringify(current, null, 2)}\n`,
+          "Save GitPlan baseline",
+          signal,
+        );
+      else if (
+        !sameValue(parseBaseline(prior, plan.project.id, current.id), current)
+      )
+        throw new GitHubError("baselineChanged");
+      return { id: current.id, name: current.name, savedAt: current.savedAt };
+    },
+
     async writeCalendar(plan, calendar, anchor, signal) {
       if (!plan.settings) throw new GitHubError("config");
       const path = settingsPath(plan.project);
@@ -1291,28 +1839,8 @@ export function createGitHubStore(
           signal,
         );
       }
-      for (const field of preview.fields) {
-        await request(
-          `mutation AddPlanField($input: CreateProjectV2FieldInput!) {
-            createProjectV2Field(input: $input) { projectV2Field { ... on ProjectV2FieldCommon { name } } }
-          }`,
-          {
-            input: {
-              projectId: project.id,
-              name: field.name,
-              dataType: field.dataType,
-              singleSelectOptions: field.options?.map((name) => ({
-                name,
-                color: "GRAY",
-                description: "",
-              })),
-            },
-          },
-          signal,
-          "field",
-          field.name,
-        );
-      }
+      for (const field of preview.fields)
+        await createField(project, field, signal);
 
       const latest = await readProjectSetup(project, signal);
       const linked = linkedRepository(latest.readme, preview.path);
@@ -1346,4 +1874,5 @@ export function createGitHubStore(
       return { repository, config };
     },
   };
+  return store;
 }

@@ -21,6 +21,7 @@ const fixture = `
   const setupScenario = scenario.has("setup");
   const scheduleScenario = scenario.has("schedule");
   const trackingScenario = scenario.has("tracking");
+  const resourceScenario = scenario.has("resources");
   const wbsScenario = scenario.has("wbs") || scheduleScenario;
   const issues = [
     { id: "a", number: 1, title: "Preparation" },
@@ -44,7 +45,7 @@ const fixture = `
   window.cacheChecks = [];
   if (scenario.has("changedTitle")) issues[0].title = "Updated on GitHub";
   window.changeTitle = title => { issues[0].title = title; };
-  const repo = { nameWithOwner: "octo/plan" };
+  const repo = { nameWithOwner: "octo/plan", isPrivate: true };
   const node = issue => ({ __typename: "Issue", ...issue, repository: repo, parent: issue.parent ? { id: issue.parent } : null,
     blockedBy: { nodes: (issue.predecessors || []).map(id => ({ id, number: issues.find(issue => issue.id === id).number, repository: repo })) } });
   const response = data => Response.json({ data });
@@ -69,6 +70,14 @@ const fixture = `
     calendar: { weekdays: [1, 2, 3, 4, 5], holidays: [], workingDays: [] },
     anchor: { direction: "from-start", date: null },
   };
+  const planningFiles = {};
+  const planningWrites = [];
+  window.planningFiles = planningFiles;
+  window.planningWrites = planningWrites;
+  window.planningVisibility = "PRIVATE";
+  window.hideBaselineIssue = false;
+  window.rejectScheduledDate = false;
+  window.removePlanningTask = (id) => membership.splice(membership.indexOf(id), 1);
   if (scheduleScenario) {
     fields[0].id = "start";
     fields[1].id = "finish";
@@ -84,6 +93,18 @@ const fixture = `
     issues[2].schedule = { mode: { name: "asap" }, duration: { number: 0 } };
     window.changeSchedule = (id, value) => Object.assign(issues.find(issue => issue.id === id).schedule, value);
     window.scheduleWrites = [];
+    if (resourceScenario) {
+      schedulingSettings.anchor.date = "2027-01-04";
+      for (const issue of issues) {
+        issue.schedule = {
+          mode: { name: issue.id === "c" ? "manual" : "asap" },
+          duration: { number: 1 },
+          start: { date: issue.id === "c" ? "2027-01-07" : "2027-01-04" },
+          finish: { date: issue.id === "c" ? "2027-01-07" : "2027-01-04" },
+        };
+      }
+      issues[0].assignees = { nodes: [{ id: "maintainer", login: "maintainer" }] };
+    }
     if (trackingScenario) {
       fields.push(
         { id: "progress", name: "Progress (%)", dataType: "NUMBER" },
@@ -151,17 +172,53 @@ const fixture = `
           fields: { nodes: fields, pageInfo: endPage } },
       });
       if (query.includes("SettingsRepository(")) return response({ repository: {
-        ...repo, viewerPermission: "WRITE", defaultBranchRef: { name: "main", target: { oid: "head" } },
+        ...repo, visibility: window.planningVisibility, viewerPermission: "WRITE", defaultBranchRef: { name: "main", target: { oid: "head" } },
       } });
+      if (resourceScenario && query.includes("SettingsFile(")) {
+        const path = variables.expression.split(":")[1];
+        const data = path === settingsPath ? schedulingSettings : planningFiles[path];
+        return response({ repository: { object: data ? { __typename: "Blob", text: JSON.stringify(data) } : null } });
+      }
       if (query.includes("SettingsFile(")) return response({ repository: { object: {
         __typename: "Blob", isTruncated: false, text: JSON.stringify(schedulingSettings),
       } } });
       if (query.includes("CachedIssueAccess(")) {
         window.cacheChecks.push(variables.ids);
+        if (window.hideBaselineIssue && variables.ids.includes("a")) {
+          return Response.json({
+            data: { viewer: { id: "test-account" }, nodes: variables.ids.map(id => id === "a" ? null : { id }) },
+            errors: [{ type: "NOT_FOUND", path: ["nodes", variables.ids.indexOf("a")] }],
+          });
+        }
         return response({
           viewer: { id: "test-account" },
-          nodes: variables.ids.map(id => scenario.has("revokedIssue") && id === "a" ? null : { id }),
+          nodes: variables.ids.map(id => (scenario.has("revokedIssue") || window.hideBaselineIssue) && id === "a" ? null : { id }),
         });
+      }
+      if (resourceScenario && query.includes("BaselineDirectory(")) {
+        const entries = Object.keys(planningFiles).filter(path => path.includes("/baselines/"))
+          .map(path => ({ type: "blob", name: path.split("/").at(-1) }));
+        return response({ repository: { object: entries.length ? { __typename: "Tree", entries } : null } });
+      }
+      if (resourceScenario && query.includes("AddPlanField(")) {
+        const { name, dataType } = variables.input;
+        const id = name === "GitPlan Resource Assignments" ? "resourceAssignments" : "effortMinutes";
+        if (fields.some(field => field.id === id)) throw new Error("Duplicate resource field");
+        fields.push({ id, name, dataType });
+        return response({ createProjectV2Field: { projectV2Field: { name } } });
+      }
+      if (resourceScenario && query.includes("SavePlanSettings(")) {
+        const { branch, expectedHeadOid, fileChanges } = variables.input;
+        const branchError = validateCommitBranch(branch);
+        if (branchError) return branchError;
+        if (expectedHeadOid !== "head") throw new Error("Incorrect planning commit base");
+        for (const { path, contents } of fileChanges.additions) {
+          const value = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(contents), c => c.charCodeAt(0))));
+          if (path === settingsPath) schedulingSettings = value;
+          else planningFiles[path] = value;
+          planningWrites.push(path);
+        }
+        return response({ createCommitOnBranch: { commit: { oid: "saved" } } });
       }
       if (query.includes("ProjectItems(")) {
         const from = Number(variables.after || 0);
@@ -215,6 +272,10 @@ const fixture = `
         }
         if (scheduleScenario && query.includes("updateProjectV2ItemFieldValue(")) {
           const issue = issues.find(issue => "item-" + issue.id === input.itemId);
+          if (window.rejectScheduledDate && ["start", "finish"].includes(input.fieldId)) {
+            window.rejectScheduledDate = false;
+            return Response.json({ errors: [{ type: "FORBIDDEN" }] });
+          }
           const value = input.fieldId === "mode"
             ? { name: ({ "m-auto": "asap", "m-late": "alap", "m-manual": "manual" })[input.value.singleSelectOptionId] } : input.value;
           issue.schedule[input.fieldId] = value;
@@ -2206,6 +2267,221 @@ async function fill(view: Bun.WebView, selector: string, value: string) {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   })()`);
 }
+
+test("RES-1〜4、BAS-1: 画面から登録・割り当て・平準化の再試行・ベースラインの比較を行う", async () => {
+  // The DOM-level tests cannot observe this route's focus, modal, and Gantt wiring.
+  await withApp(async (view, url) => {
+    await load(view, new URL("/mock?schedule&resources", url));
+    await connect(view, "fixture-resources");
+    await clickButton(view, "Open project");
+    await waitForRows(view);
+    await planMenu(view, "Resources");
+    await clickButton(view, "Review resource setup");
+    await clickButton(view, "Enable resource management");
+    await clickButton(view, "Add person");
+    await fill(
+      view,
+      ".side-panel fieldset fieldset input:not([type])",
+      "Planner",
+    );
+    await clickButton(view, "Save settings to GitHub");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          `Object.values(window.planningFiles).some(file => file.resources?.[0]?.name === "Planner")`,
+        ),
+      )
+      .toBe(true);
+
+    for (const title of ["Preparation", "Review"]) {
+      await openDetails(view, title);
+      await view.evaluate(`(() => {
+        const select = document.querySelector('[aria-label="Resource assignments"] select');
+        select.value = select.options[1].value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      await clickButton(view, "Update assignments");
+    }
+    await fill(view, '[aria-label="Effort (minutes)"] input', "480");
+    await clickButton(view, "Set effort");
+    await applyMenu(view, "Review and apply");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(
+        () =>
+          view.evaluate(`window.scheduleWrites
+        .filter(([key]) => ["resourceAssignments", "effortMinutes"].includes(key)).length`),
+        { timeout: 7000 },
+      )
+      .toBe(3);
+    expect(await view.evaluate("window.scheduleWrites")).toContainEqual([
+      "effortMinutes",
+      "b",
+      { number: 480 },
+    ]);
+    await openDetails(view, "Preparation");
+    expect(
+      await view.evaluate(
+        `document.querySelector('.side-panel input[name="assignees"]').value`,
+      ),
+    ).toContain("maintainer");
+
+    await planMenu(view, "Resource workload");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          `document.querySelector(".side-panel table").textContent`,
+        ),
+      )
+      .toContain("200%");
+    await planMenu(view, "Resource leveling");
+    await clickButton(view, "Preview leveling");
+    await expect
+      .poll(() =>
+        view.evaluate(`document.querySelector(".side-panel").textContent`),
+      )
+      .toContain("2027-01-05");
+    await clickButton(view, "Add to draft");
+    await applyMenu(view, "Review and apply");
+    await view.evaluate(`window.changeSchedule("c", {
+      start: { date: "2027-01-08" }, finish: { date: "2027-01-08" }
+    })`);
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"), { timeout: 6000 })
+      .toContain("The plan changed after preview. Open resource leveling");
+    expect(
+      await view.evaluate(
+        `window.planningFiles[".gitplan/project/leveling.json"]`,
+      ),
+    ).toBeUndefined();
+    await clickButton(view, "Preview leveling");
+    await clickButton(view, "Add to draft");
+    await view.evaluate("window.rejectScheduledDate = true");
+    await applyMenu(view, "Review and apply");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          `window.planningFiles[".gitplan/project/leveling.json"]?.delays`,
+        ),
+      )
+      .toEqual({ b: 1 });
+    await applyMenu(view, "Retry applying changes");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(
+        () =>
+          view.evaluate(
+            `window.scheduleWrites.some(([field, id, value]) => field === "finish" && id === "b" && value.date === "2027-01-05")`,
+          ),
+        { timeout: 6000 },
+      )
+      .toBe(true);
+    expect(
+      await view.evaluate(
+        `window.planningWrites.filter(path => path.endsWith("/leveling.json")).length`,
+      ),
+    ).toBe(1);
+
+    await planMenu(view, "Projects");
+    await clickButton(view, "Open project");
+    await waitForRows(view);
+    await planMenu(view, "Baselines");
+    await fill(view, ".side-panel form input", "January plan");
+    await clickButton(view, "Review baseline");
+    await clickButton(view, "Save baseline");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          `Boolean(document.querySelector('.baseline-bar[data-baseline-task="b"]'))`,
+        ),
+      )
+      .toBe(true);
+    expect(
+      await view.evaluate(
+        `Object.values(window.planningFiles).find(file => file.name === "January plan").tasks.find(task => task.id === "b").finish`,
+      ),
+    ).toBe("2027-01-05");
+    await fill(view, ".side-panel form input", "Public save attempt");
+    await clickButton(view, "Review baseline");
+    await view.evaluate('window.planningVisibility = "PUBLIC"');
+    await clickButton(view, "Save baseline");
+    await expect
+      .poll(() => view.evaluate("document.body.textContent"), { timeout: 6000 })
+      .toContain("Plan data containing private tasks cannot be saved");
+    expect(
+      await view.evaluate(
+        `window.planningWrites.filter(path => path.includes("/baselines/")).length`,
+      ),
+    ).toBe(1);
+    await view.evaluate('window.planningVisibility = "PRIVATE"');
+    await planMenu(view, "Resource leveling");
+    await clickButton(view, "Preview undoing the last leveling change");
+    await clickButton(view, "Add to draft");
+    await applyMenu(view, "Review and apply");
+    await clickButton(view, "Apply to GitHub");
+    await expect
+      .poll(
+        () =>
+          view.evaluate(`({
+        delays: window.planningFiles[".gitplan/project/leveling.json"]?.delays,
+        alerts: [...document.querySelectorAll("[role=alert]")].map(node => node.textContent)
+      })`),
+        { timeout: 6000 },
+      )
+      .toMatchObject({ delays: {}, alerts: [] });
+    await expect
+      .poll(
+        () =>
+          view.evaluate(`window.scheduleWrites
+      .some(([field, id, value]) => field === "finish" && id === "b" && value.date === "2027-01-04")`),
+        { timeout: 6000 },
+      )
+      .toBe(true);
+    await planMenu(view, "Projects");
+    await clickButton(view, "Open project");
+    await waitForRows(view);
+    await planMenu(view, "Baselines");
+    await expect
+      .poll(() =>
+        view.evaluate(
+          `document.querySelector(".side-panel select")?.options.length`,
+        ),
+      )
+      .toBe(2);
+    await view.evaluate(`(() => {
+      const list = document.querySelector(".side-panel select");
+      list.value = list.options[1].value;
+      list.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          `document.querySelector(".side-panel tbody")?.textContent`,
+        ),
+      )
+      .toContain("-1");
+    await view.evaluate(`(() => {
+      window.hideBaselineIssue = true;
+      window.removePlanningTask("a");
+      window.removePlanningTask("c");
+      window.refreshWbs();
+    })()`);
+    await expect
+      .poll(() =>
+        view.evaluate(
+          `document.querySelector(".side-panel tbody")?.textContent`,
+        ),
+      )
+      .toContain("Removed from project");
+    expect(
+      await view.evaluate(
+        `document.querySelector(".side-panel tbody").rows.length`,
+      ),
+    ).toBe(2);
+  });
+}, 40_000);
 
 const predecessorCell = (id: string) =>
   `tr:has([data-wbs-task="${id}"]) .predecessor-cell`;

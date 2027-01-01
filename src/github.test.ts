@@ -4,6 +4,151 @@ import type { PlanSettings } from "./plan";
 
 const project = { id: "P1", title: "Release", number: 1 };
 const endPage = { hasNextPage: false, endCursor: null };
+
+test("RES-1 フィールド作成の失敗後に再試行し、作成済みのフィールドを使う", async () => {
+  const prefix = ".gitplan/P1/";
+  const settings: PlanSettings = {
+    version: 1,
+    projectId: "P1",
+    defaultRepository: "org/settings",
+    calendar: { weekdays: [1], holidays: [], workingDays: [] },
+    anchor: { direction: "from-start", date: null },
+  };
+  const files = new Map([[`${prefix}plan.json`, JSON.stringify(settings)]]);
+  const fields: { id: string; name: string; dataType: string }[] = [];
+  let fail = true;
+  let visibility = "PRIVATE";
+  let permission = "WRITE";
+  const store = createGitHubStore("fixture-token", async (_url, init) => {
+    const { query, variables } = JSON.parse(String(init.body));
+    if (query.includes("ProjectSetup(")) {
+      return Response.json({
+        data: {
+          viewer: { id: "viewer" },
+          node: {
+            viewerCanUpdate: true,
+            readme: "GitPlan: `org/settings/.gitplan/P1/plan.json`",
+            fields: { nodes: fields, pageInfo: endPage },
+          },
+        },
+      });
+    }
+    if (query.includes("SettingsRepository("))
+      return Response.json({
+        data: {
+          repository: {
+            nameWithOwner: "org/settings",
+            viewerPermission: permission,
+            visibility,
+            defaultBranchRef: { name: "main", target: { oid: "head" } },
+          },
+        },
+      });
+    if (query.includes("SettingsFile(")) {
+      const text = files.get(variables.expression.split(":")[1]);
+      return Response.json({
+        data: { repository: { object: text ? { text } : null } },
+      });
+    }
+    if (query.includes("AddPlanField(")) {
+      const { name, dataType } = variables.input;
+      if (fields.length && fail) {
+        fail = false;
+        return Response.json({ errors: [{ type: "FORBIDDEN" }] });
+      }
+      fields.push({ id: String(fields.length + 1), name, dataType });
+      return Response.json({
+        data: { createProjectV2Field: { projectV2Field: { name } } },
+      });
+    }
+    if (query.includes("SavePlanSettings(")) {
+      expect(variables.input.expectedHeadOid).toBe("head");
+      for (const { path, contents } of variables.input.fileChanges.additions) {
+        files.set(
+          path,
+          new TextDecoder().decode(
+            Uint8Array.from(atob(contents), (c) => c.charCodeAt(0)),
+          ),
+        );
+      }
+      return Response.json({
+        data: { createCommitOnBranch: { commit: { oid: "next" } } },
+      });
+    }
+    expect(query).toContain("ProjectItems(");
+    return Response.json({
+      data: { node: { items: { nodes: [], pageInfo: endPage } } },
+    });
+  });
+
+  const original = await store.readPlan(project);
+  fields.push(
+    ...Array.from({ length: 49 }, (_, index) => ({
+      id: `existing-${index}`,
+      name: `Custom ${index}`,
+      dataType: "TEXT",
+    })),
+  );
+  await expect(store.previewResources(original)).rejects.toMatchObject({
+    kind: "fieldLimit",
+  });
+  fields.length = 0;
+  fields.push({
+    id: "conflicting",
+    name: "GitPlan Resource Assignments",
+    dataType: "NUMBER",
+  });
+  await expect(store.previewResources(original)).rejects.toMatchObject({
+    kind: "fieldConflict",
+    field: "GitPlan Resource Assignments",
+  });
+  fields.length = 0;
+  permission = "READ";
+  await expect(store.previewResources(original)).rejects.toMatchObject({
+    kind: "repositoryWrite",
+  });
+  permission = "WRITE";
+  expect(files.size).toBe(1);
+  const preview = await store.previewResources(original);
+  await expect(store.enableResources(original, preview)).rejects.toMatchObject({
+    kind: "permissions",
+  });
+  expect(fields.map(({ name }) => name)).toEqual([
+    "GitPlan Resource Assignments",
+  ]);
+  expect(JSON.parse(files.get(`${prefix}plan.json`) ?? "").version).toBe(1);
+  expect((await store.readPlan(project)).resources).toBeUndefined();
+  const enabled = await store.enableResources(original, preview);
+  expect(fields.map(({ name }) => name)).toEqual([
+    "GitPlan Resource Assignments",
+    "GitPlan Effort (minutes)",
+  ]);
+  expect(enabled.settings?.config.version).toBe(2);
+  expect(enabled.resources?.dayMinutes).toBe(480);
+  if (!enabled.resources) throw new Error("Missing resource settings");
+  const before = files.get(`${prefix}resources.json`);
+  const changed = {
+    ...enabled.resources,
+    resources: [
+      {
+        id: "r1",
+        kind: "person" as const,
+        name: "Alex",
+        capacity: 80,
+        daysOff: ["2027-02-10"],
+      },
+    ],
+  };
+  visibility = "PUBLIC";
+  await expect(store.writeResources(enabled, changed)).rejects.toMatchObject({
+    kind: "resourceVisibility",
+  });
+  expect(files.get(`${prefix}resources.json`)).toBe(before);
+  visibility = "PRIVATE";
+  await store.writeResources(enabled, changed);
+  expect((await store.readPlan(project)).resources).toEqual(changed);
+});
+
 const issue = (index: number) => ({
   type: "ISSUE",
   start: { date: "2026-12-29" },

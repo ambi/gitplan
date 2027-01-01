@@ -1,8 +1,11 @@
 import { dayNumber, isoDate } from "./dates";
+import { type Delays, scheduleWithLeveling } from "./leveling";
 import type { PlanSettings, Task } from "./plan";
+import { effortDuration, withEffortDurations } from "./resource-schedule";
+import type { ResourceSettings } from "./resources";
 import {
-  calculateSchedule,
   cyclicLinks,
+  hasStarted,
   keepsStoredDates,
   shownDates,
   taskDependencies,
@@ -12,7 +15,10 @@ import { dependencyPatch } from "./schedule-fields";
 import { workCalendar } from "./work-calendar";
 
 export type DragKind = "move" | "resize";
-export type DragConfig = Pick<PlanSettings, "calendar" | "anchor">;
+export type DragConfig = Pick<PlanSettings, "calendar" | "anchor"> & {
+  resources?: ResourceSettings;
+  delays?: Delays;
+};
 export type Bar = { start: number; finish: number };
 type Bars = ReadonlyMap<string, Bar>;
 type Tasks = ReadonlyMap<string, Task>;
@@ -44,7 +50,7 @@ export type DragBlock =
 export function dragBlock(task: Task, summary: boolean): DragBlock | undefined {
   if (summary) return "summary";
   if (task.status) return "closed";
-  if ((task.progress ?? 0) >= 1) return "started";
+  if (hasStarted(task)) return "started";
   if (task.fixedStart || task.fixedFinish) return "fixed";
   if (taskMode(task) !== "manual" && keepsStoredDates(task))
     return "unreadable";
@@ -90,11 +96,30 @@ export function movedBars(
 ) {
   const edited = new Map(tasks);
   const task = tasks.get(id);
-  if (task) edited.set(id, { ...task, ...patch });
-  const schedule = calculateSchedule(edited, config.calendar, config.anchor);
+  if (task) {
+    const duration = config.resources
+      ? effortDuration(task, config.resources)
+      : undefined;
+    const resizing =
+      duration !== undefined &&
+      patch.duration !== undefined &&
+      patch.duration !== duration;
+    edited.set(id, {
+      ...task,
+      ...patch,
+      ...(resizing ? { effortMinutes: undefined } : {}),
+    });
+  }
+  const schedule = scheduleWithLeveling(
+    edited,
+    config,
+    config.resources,
+    config.delays,
+  );
+  const prepared = withEffortDurations(edited, config.resources);
   const moved = new Map<string, Bar>();
   for (const [id, bar] of bars) {
-    const task = edited.get(id);
+    const task = prepared.get(id);
     if (!task) continue;
     const dates = shownDates(task, schedule, config.anchor.date);
     if (!dates.start || !dates.finish) continue;
@@ -199,10 +224,11 @@ export function previewDrag({
       seen.add(current.id);
       free.set(current.id, { ...current, blockedBy: [] });
     }
-    const independent = calculateSchedule(
+    const independent = scheduleWithLeveling(
       free,
-      config.calendar,
-      config.anchor,
+      config,
+      config.resources,
+      config.delays,
     ).dates.get(id)?.start;
     if (independent && dayNumber(independent) < placed.start)
       return "dependency";

@@ -14,6 +14,8 @@ export function taskMode(task: Task) {
   return task.mode ?? (task.start || task.finish ? "manual" : "asap");
 }
 
+export const hasStarted = (task: Task) => (task.progress ?? 0) >= 1;
+
 export function keepsStoredDates(task: Task) {
   return (
     taskMode(task) === "manual" ||
@@ -141,7 +143,7 @@ function actualFinish(task: Task) {
 }
 
 function pinnedStart(task: Task) {
-  return task.status === "completed" || (task.progress ?? 0) >= 1
+  return task.status === "completed" || hasStarted(task)
     ? (task.start ?? task.fixedStart)
     : task.fixedStart;
 }
@@ -223,6 +225,10 @@ export function calculateSchedule(
   allTasks: ReadonlyMap<string, Task>,
   calendar: PlanSettings["calendar"],
   anchor?: PlanSettings["anchor"] | string | null,
+  positioning?: {
+    lower: ReadonlyMap<string, number>;
+    fixed: ReadonlyMap<string, Dates>;
+  },
 ) {
   const work = workCalendar(calendar);
   const { tasks, children } = scheduledTasks(allTasks);
@@ -250,7 +256,10 @@ export function calculateSchedule(
         work,
         start,
         finishTargets,
-        placements,
+        positioning
+          ? new Map([...(placements ?? []), ...positioning.lower])
+          : placements,
+        positioning?.fixed,
       );
       if (!result.finishMoves.length) return result;
       for (const { key, target } of result.finishMoves)
@@ -485,6 +494,7 @@ function calculatePass(
   anchorDay: number | undefined,
   finishTargets: ReadonlyMap<string, string>,
   preferred?: ReadonlyMap<string, number>,
+  fixed?: ReadonlyMap<string, Dates>,
 ) {
   const nodes = new Map<
     string,
@@ -510,6 +520,7 @@ function calculatePass(
     const gate = vertex(task.id, ({ bounds }) => maxDay(bounds));
     const start = vertex(task.id, ({ bounds, children }) => {
       if (group) return minDay(children);
+      if (fixed?.has(task.id)) return date(fixed.get(task.id)?.start);
       if (manual) return date(task.start);
       const fixedStart = date(pinnedStart(task));
       if (fixedStart !== undefined) return fixedStart;
@@ -532,6 +543,7 @@ function calculatePass(
     });
     const finish = vertex(task.id, ({ children }) => {
       if (group) return maxDay(children);
+      if (fixed?.has(task.id)) return date(fixed.get(task.id)?.finish);
       if (lockedFinish !== undefined) return lockedFinish;
       if (manual) return date(task.finish);
       if (task.fixedFinish) return dayNumber(task.fixedFinish);
